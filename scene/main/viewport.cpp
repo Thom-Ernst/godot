@@ -2141,6 +2141,9 @@ void Viewport::_gui_input_event(Ref<InputEvent> p_event) {
 						}
 						gui.tooltip_control = over;
 						gui.tooltip_pos = new_tooltip_pos;
+						// EAWR (not upstream): re-read the setting per tooltip timer, so a game that sets it after the root
+						// window exists (EAWR applies GameConstants Tooltip_Delay after mounting its data) is followed.
+						gui.tooltip_delay = GLOBAL_GET_CACHED(double, "gui/timers/tooltip_delay_sec");
 						gui.tooltip_timer = get_tree()->create_timer(gui.tooltip_delay);
 						gui.tooltip_timer->set_ignore_time_scale(true);
 						gui.tooltip_timer->connect("timeout", callable_mp(this, &Viewport::_gui_show_tooltip));
