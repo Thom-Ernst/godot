@@ -7,9 +7,11 @@
 #include "rendering_device_probe.h"
 
 #include "core/io/dir_access.h"
+#include "core/math/math_funcs.h"
 #include "core/os/os.h"
 #include "core/os/time.h"
 #include "core/string/print_string.h"
+#include "core/variant/variant.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 bool RenderingDeviceProbe::markers_enabled = false;
