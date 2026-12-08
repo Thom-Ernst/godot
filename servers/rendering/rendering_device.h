@@ -1876,6 +1876,7 @@ public:
 	void _free_internal(RID p_id);
 	void _begin_frame(bool p_presented = false);
 	void _end_frame();
+	void _probe_inject_hang(); // GPU-hang probe self-test (--probe-selftest-hang): never call outside it.
 	void _execute_frame(bool p_present);
 	void _stall_for_frame(uint32_t p_frame);
 	void _stall_for_previous_frames();

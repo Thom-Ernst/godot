@@ -895,6 +895,14 @@ public:
 	/**** DEBUG *****/
 	/****************/
 	virtual void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override final;
+	// GPU-hang probe (--probe-markers): ID3D12GraphicsCommandList2::WriteBufferImmediate markers into a readback-heap buffer.
+	virtual void command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end, uint32_t p_queue) override final;
+	virtual const volatile uint32_t *probe_marker_memory() const override final { return probe_marker_ptr; }
+	virtual String probe_marker_mechanism() const override final { return String("ID3D12GraphicsCommandList2::WriteBufferImmediate (MARKER_IN begin / MARKER_OUT end) on the main queue; the transfer queue is a COPY queue and carries no markers"); }
+	virtual String probe_device_removed_report() override final;
+	BufferID probe_marker_buffer;
+	volatile uint32_t *probe_marker_ptr = nullptr;
+	D3D12_GPU_VIRTUAL_ADDRESS probe_marker_address = 0;
 
 	/********************/
 	/**** SUBMISSION ****/

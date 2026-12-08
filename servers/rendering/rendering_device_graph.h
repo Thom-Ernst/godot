@@ -35,6 +35,7 @@
 #include "servers/rendering/rendering_device_driver.h"
 
 #ifdef DEV_ENABLED
+#include "core/templates/hash_map.h"
 #include "core/templates/rb_map.h"
 #endif
 
@@ -824,6 +825,9 @@ private:
 	LocalVector<Color> command_label_colors;
 	LocalVector<uint32_t> command_label_offsets;
 	int32_t command_label_index = -1;
+
+	// GPU-hang probe: the first shader each recorded list bound, by command index (only filled with --probe-markers).
+	HashMap<int32_t, String> probe_command_names;
 	DrawInstructionList draw_instruction_list;
 	ComputeInstructionList compute_instruction_list;
 	RaytracingInstructionList raytracing_instruction_list;

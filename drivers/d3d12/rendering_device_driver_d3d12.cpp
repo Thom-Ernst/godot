@@ -35,6 +35,7 @@
 #include "core/os/os.h"
 #include "drivers/d3d12/d3d12_hooks.h"
 #include "drivers/d3d12/rendering_context_driver_d3d12.h"
+#include "servers/rendering/rendering_device_probe.h"
 
 #include <drivers/d3d12/godot_d3d12ma.h>
 #include <drivers/d3d12/godot_nir.h>
@@ -5663,6 +5664,71 @@ void RenderingDeviceDriverD3D12::command_insert_breadcrumb(CommandBufferID p_cmd
 	// TODO: Implement via DRED.
 }
 
+void RenderingDeviceDriverD3D12::command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end, uint32_t p_queue) {
+	if (probe_marker_ptr == nullptr || p_queue != 0) {
+		return; // Queue 1 is the COPY queue here: WriteBufferImmediate is not available on it.
+	}
+	const CommandBufferInfo *cmd_buf_info = (const CommandBufferInfo *)p_cmd_buffer.id;
+	ComPtr<ID3D12GraphicsCommandList2> query_holder;
+	ID3D12GraphicsCommandList2 *list2 = nullptr;
+	if (cmd_buf_info->cmd_list_7) {
+		list2 = cmd_buf_info->cmd_list_7.Get();
+	} else if (cmd_buf_info->cmd_list_5) {
+		list2 = cmd_buf_info->cmd_list_5.Get();
+	} else if (SUCCEEDED(cmd_buf_info->cmd_list->QueryInterface(IID_PPV_ARGS(query_holder.GetAddressOf())))) {
+		list2 = query_holder.Get();
+	}
+	if (list2 == nullptr) {
+		return;
+	}
+	D3D12_WRITEBUFFERIMMEDIATE_PARAMETER parameter = {};
+	parameter.Dest = probe_marker_address + (p_end ? 64 : 0);
+	parameter.Value = p_value;
+	const D3D12_WRITEBUFFERIMMEDIATE_MODE mode = p_end ? D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT : D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN;
+	list2->WriteBufferImmediate(1, &parameter, &mode);
+}
+
+// Empty while the device is fine. After a removal: the reason, the command lists DRED saw unfinished (with the next
+// operation they were about to run) and the page-fault address, if any. Called from the probe watchdog thread.
+String RenderingDeviceDriverD3D12::probe_device_removed_report() {
+	if (!device) {
+		return String();
+	}
+	const HRESULT reason = device->GetDeviceRemovedReason();
+	if (SUCCEEDED(reason)) {
+		return String();
+	}
+	String text = vformat("GetDeviceRemovedReason = 0x%08x", (uint32_t)reason);
+	ComPtr<ID3D12DeviceRemovedExtendedData1> dred;
+	if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(dred.GetAddressOf()))) && dred) {
+		D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 breadcrumbs = {};
+		if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput1(&breadcrumbs))) {
+			int unfinished = 0;
+			for (const D3D12_AUTO_BREADCRUMB_NODE1 *node = breadcrumbs.pHeadAutoBreadcrumbNode; node != nullptr && unfinished < 16; node = node->pNext) {
+				const uint32_t last = node->pLastBreadcrumbValue != nullptr ? *node->pLastBreadcrumbValue : 0;
+				if (last >= node->BreadcrumbCount) {
+					continue;
+				}
+				unfinished++;
+				text += vformat(" | DRED command list %s: completed %d of %d operations, next operation type %d", node->pCommandListDebugNameA != nullptr ? String::utf8(node->pCommandListDebugNameA) : String("(unnamed)"), last, (uint32_t)node->BreadcrumbCount, node->pCommandHistory != nullptr ? (int)node->pCommandHistory[last] : -1);
+				for (UINT i = 0; i < node->BreadcrumbContextsCount && node->pBreadcrumbContexts != nullptr; i++) {
+					if (node->pBreadcrumbContexts[i].BreadcrumbIndex >= last && node->pBreadcrumbContexts[i].BreadcrumbIndex <= last + 2 && node->pBreadcrumbContexts[i].pContextString != nullptr) {
+						text += " context " + String(node->pBreadcrumbContexts[i].pContextString);
+					}
+				}
+			}
+			if (unfinished == 0) {
+				text += " | DRED: no unfinished command list recorded";
+			}
+		}
+		D3D12_DRED_PAGE_FAULT_OUTPUT1 page_fault = {};
+		if (SUCCEEDED(dred->GetPageFaultAllocationOutput1(&page_fault)) && page_fault.PageFaultVA != 0) {
+			text += vformat(" | DRED page fault at GPU address 0x%x", (uint64_t)page_fault.PageFaultVA);
+		}
+	}
+	return text;
+}
+
 /********************/
 /**** SUBMISSION ****/
 /********************/
@@ -5945,6 +6011,12 @@ RenderingDeviceDriverD3D12::RenderingDeviceDriverD3D12(RenderingContextDriverD3D
 }
 
 RenderingDeviceDriverD3D12::~RenderingDeviceDriverD3D12() {
+	if (probe_marker_buffer.id != 0) {
+		probe_marker_ptr = nullptr;
+		buffer_unmap(probe_marker_buffer);
+		buffer_free(probe_marker_buffer);
+		probe_marker_buffer = BufferID();
+	}
 	rtv_descriptor_heap_pool.free(null_rtv_alloc);
 
 	for (FrameInfo &f : frames) {
@@ -6412,6 +6484,17 @@ Error RenderingDeviceDriverD3D12::initialize(uint32_t p_device_index, uint32_t p
 
 	err = _initialize_command_signatures();
 	ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
+
+	if (RenderingDeviceProbe::markers_enabled) {
+		// Readback-heap memory (the engine's allocation for a GPU-written, CPU-read buffer): it stays readable after a device removal.
+		probe_marker_buffer = buffer_create(256, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
+		uint8_t *mapped = probe_marker_buffer.id != 0 ? buffer_map(probe_marker_buffer) : nullptr;
+		if (mapped != nullptr) {
+			memset(mapped, 0, 256);
+			probe_marker_ptr = reinterpret_cast<volatile uint32_t *>(mapped);
+			probe_marker_address = ((const BufferInfo *)probe_marker_buffer.id)->gpu_virtual_address;
+		}
+	}
 
 	return OK;
 }

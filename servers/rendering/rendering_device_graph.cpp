@@ -1127,7 +1127,11 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 		uint32_t probe_seq = 0;
 		if (probe != nullptr) {
 			const char *probe_label = command->label_index >= 0 && (uint32_t)command->label_index < command_label_count ? &command_label_chars[command_label_offsets[command->label_index]] : nullptr;
-			probe_seq = probe->register_workload(probe_label, _probe_command_type_name(command->type));
+			String probe_detail;
+			if (const String *noted = probe_command_names.getptr((int32_t)command_index)) {
+				probe_detail = *noted;
+			}
+			probe_seq = probe->register_workload(probe_label, _probe_command_type_name(command->type), probe_detail);
 			driver->command_probe_marker(r_command_buffer, probe_seq, false);
 		}
 
@@ -1828,6 +1832,7 @@ void RenderingDeviceGraph::begin() {
 	command_synchronization_index = -1;
 	command_synchronization_pending = false;
 	command_label_index = -1;
+	probe_command_names.clear();
 	frames[frame].secondary_command_buffers_used = 0;
 	draw_instruction_list.index = 0;
 	compute_instruction_list.index = 0;
@@ -2175,6 +2180,9 @@ void RenderingDeviceGraph::add_compute_list_end() {
 	command->self_stages = compute_instruction_list.stages;
 	command->instruction_data_size = instruction_data_size;
 	memcpy(command->instruction_data(), compute_instruction_list.data.ptr(), instruction_data_size);
+	if (RenderingDeviceProbe::get_singleton() != nullptr) {
+		probe_command_names[command_index] = RenderingDeviceProbe::take_noted_shader();
+	}
 	_add_command_to_graph(compute_instruction_list.command_trackers.ptr(), compute_instruction_list.command_tracker_usages.ptr(), compute_instruction_list.command_trackers.size(), command_index, command);
 }
 
@@ -2399,6 +2407,9 @@ void RenderingDeviceGraph::add_draw_list_end() {
 	command->split_cmd_buffer = draw_instruction_list.split_cmd_buffer;
 	command->clear_values_count = draw_instruction_list.attachment_clear_values.size();
 	command->trackers_count = trackers_count;
+	if (RenderingDeviceProbe::get_singleton() != nullptr) {
+		probe_command_names[command_index] = RenderingDeviceProbe::take_noted_shader();
+	}
 
 	// Initialize the load and store operations to their default behaviors. The store behavior will be modified if a command depends on the result of this render pass.
 	uint32_t attachment_op_count = draw_instruction_list.attachment_operations.size();

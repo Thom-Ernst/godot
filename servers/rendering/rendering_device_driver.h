@@ -845,8 +845,11 @@ public:
 	virtual void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) = 0;
 
 	// Opt-in GPU breadcrumb markers (--probe-markers, see rendering_device_probe.h). p_end false writes the "begin"
-	// value (top of pipe), true the "end" value (bottom of pipe). No-ops unless a driver implements them.
-	virtual void command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end) {}
+	// value (top of pipe), true the "end" value (bottom of pipe). p_queue picks the marker slot (0 main queue, 1 transfer
+	// queue). No-ops unless a driver implements them.
+	virtual void command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end, uint32_t p_queue = 0) {}
+	// Device-removed text for the probe watchdog (D3D12: DRED breadcrumbs and page faults); empty while the device is fine.
+	virtual String probe_device_removed_report() { return String(); }
 	virtual const volatile uint32_t *probe_marker_memory() const { return nullptr; }
 	virtual String probe_marker_mechanism() const { return "none"; }
 

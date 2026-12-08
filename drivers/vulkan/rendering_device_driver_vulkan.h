@@ -778,7 +778,7 @@ public:
 	/**** DEBUG *****/
 	/****************/
 	virtual void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override final;
-	virtual void command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end) override final;
+	virtual void command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end, uint32_t p_queue) override final;
 	virtual const volatile uint32_t *probe_marker_memory() const override final;
 	virtual String probe_marker_mechanism() const override final { return device_functions.CmdWriteBufferMarkerAMD != nullptr ? String("vkCmdWriteBufferMarkerAMD (VK_AMD_buffer_marker): begin at top of pipe, end at bottom of pipe") : String("vkCmdFillBuffer fallback (no VK_AMD_buffer_marker): end marker behind a full barrier"); }
 	void print_lost_device_info();

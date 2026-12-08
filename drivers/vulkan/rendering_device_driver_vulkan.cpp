@@ -1886,7 +1886,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 
 	if (RenderingDeviceProbe::markers_enabled) {
 		// Host-visible, host-coherent, not host-cached (the readback allocation type), kept mapped for the whole run.
-		// Slot layout: uint32 [0] = last begin value, uint32 [16] = last end value (64-byte stride).
+		// Slot layout: per queue (0 main, 1 transfer) 128 bytes: uint32 [q * 32] = last begin value, uint32 [q * 32 + 16] = last end value.
 		probe_marker_buffer = buffer_create(256, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
 		uint8_t *mapped = probe_marker_buffer.id != 0 ? buffer_map(probe_marker_buffer) : nullptr;
 		if (mapped != nullptr) {
@@ -6959,13 +6959,14 @@ const volatile uint32_t *RenderingDeviceDriverVulkan::probe_marker_memory() cons
 	return probe_marker_ptr;
 }
 
-void RenderingDeviceDriverVulkan::command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end) {
+void RenderingDeviceDriverVulkan::command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end, uint32_t p_queue) {
 	if (probe_marker_ptr == nullptr) {
 		return;
 	}
 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
 	VkBuffer vk_buffer = ((BufferInfo *)probe_marker_buffer.id)->vk_buffer;
-	const VkDeviceSize offset = p_end ? 64 : 0;
+	// Slot layout: 128 bytes per queue, begin at +0, end at +64.
+	const VkDeviceSize offset = (VkDeviceSize)(p_queue & 1u) * 128 + (p_end ? 64 : 0);
 	if (device_functions.CmdWriteBufferMarkerAMD != nullptr) {
 		// Top of pipe: written when the command processor reaches it. Bottom of pipe: written when all earlier work is done.
 		device_functions.CmdWriteBufferMarkerAMD(command_buffer->vk_command_buffer, p_end ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk_buffer, offset, p_value);

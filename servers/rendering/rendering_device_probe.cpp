@@ -17,6 +17,8 @@
 bool RenderingDeviceProbe::markers_enabled = false;
 bool RenderingDeviceProbe::labels_enabled = false;
 String RenderingDeviceProbe::directory;
+String RenderingDeviceProbe::selftest_label;
+uint32_t RenderingDeviceProbe::selftest_delay_seconds = 30;
 RenderingDeviceProbe *RenderingDeviceProbe::singleton = nullptr;
 
 namespace {
@@ -30,6 +32,14 @@ uint64_t fnv(uint64_t p_hash, const char *p_text) {
 String csv(const String &p_text) {
 	return "\"" + p_text.replace("\"", "\"\"") + "\"";
 }
+
+const char *queue_name(uint32_t p_queue) {
+	return p_queue == 0 ? "main" : "transfer";
+}
+
+// The first shader a thread binds while it records a draw or compute list (see note_shader).
+thread_local String noted_shader;
+thread_local bool noted_more = false;
 } // namespace
 
 void RenderingDeviceProbe::start(RenderingDeviceDriver *p_driver, const String &p_mechanism, const String &p_gpu, const String &p_driver_info) {
@@ -48,6 +58,7 @@ void RenderingDeviceProbe::start(RenderingDeviceDriver *p_driver, const String &
 	probe->gpu = p_gpu;
 	probe->driver_info = p_driver_info;
 	probe->pid = (uint32_t)OS::get_singleton()->get_process_id();
+	probe->start_msec = OS::get_singleton()->get_ticks_msec();
 	probe->dir = directory.is_empty() ? OS::get_singleton()->get_executable_path().get_base_dir().path_join("probe") : directory;
 	DirAccess::make_dir_recursive_absolute(probe->dir);
 	const String trail_path = probe->dir.path_join(itos(probe->pid) + "-trail.csv");
@@ -61,6 +72,10 @@ void RenderingDeviceProbe::start(RenderingDeviceDriver *p_driver, const String &
 	probe->trail->flush();
 	singleton = probe;
 	print_line(vformat("PROBE markers: on, mechanism=%s, dir=%s, pid=%d, gpu=%s, driver=%s", p_mechanism, probe->dir, probe->pid, p_gpu, p_driver_info));
+	print_line("PROBE markers: queue 0 = main queue (frame start, transfer barriers, every render graph command), queue 1 = transfer queue (transfer-worker uploads).");
+	if (!selftest_label.is_empty()) {
+		print_line(vformat("PROBE SELFTEST armed: a never-ending compute dispatch will be injected under the label '%s' %d s after start. This WILL hang the GPU.", selftest_label, (int)selftest_delay_seconds));
+	}
 	probe->_write_markers_json();
 	probe->thread.start(_thread_func, probe);
 }
@@ -82,9 +97,53 @@ void RenderingDeviceProbe::begin_frame_graph() {
 	ordinals.clear();
 }
 
-uint32_t RenderingDeviceProbe::register_workload(const char *p_label, const char *p_type) {
+void RenderingDeviceProbe::note_shader(const String &p_shader_name) {
+	if (p_shader_name.is_empty()) {
+		return;
+	}
+	if (noted_shader.is_empty()) {
+		noted_shader = p_shader_name;
+	} else if (noted_shader != p_shader_name) {
+		noted_more = true;
+	}
+}
+
+String RenderingDeviceProbe::take_noted_shader() {
+	String result = noted_shader;
+	if (noted_more && !result.is_empty()) {
+		result += "+";
+	}
+	noted_shader = String();
+	noted_more = false;
+	return result;
+}
+
+uint32_t RenderingDeviceProbe::_register_key(uint64_t p_key, const String &p_name) {
+	// registry_mutex held by the caller.
+	HashMap<uint64_t, uint32_t>::Iterator found = key_to_id.find(p_key);
+	if (found) {
+		return found->value;
+	}
+	Entry entry;
+	entry.label = p_name;
+	entries.push_back(entry);
+	const uint32_t id = entries.size();
+	key_to_id.insert(p_key, id);
+	registry_dirty = true;
+	return id;
+}
+
+uint32_t RenderingDeviceProbe::_next_seq(uint32_t p_queue, uint32_t p_id) {
+	const uint32_t seq = recorded_seq[p_queue].increment();
+	ring_id[p_queue][seq & (RING_SIZE - 1)].set(p_id);
+	ring_frame[p_queue][seq & (RING_SIZE - 1)].set(frame.get());
+	return seq;
+}
+
+uint32_t RenderingDeviceProbe::register_workload(const char *p_label, const char *p_type, const String &p_detail, uint32_t p_queue) {
 	const char *label = p_label != nullptr ? p_label : "(no label)";
-	const uint64_t label_hash = fnv(fnv(14695981039346656037ULL, label), p_type);
+	const CharString detail = p_detail.utf8();
+	const uint64_t label_hash = fnv(fnv(fnv(14695981039346656037ULL, label), p_type), detail.get_data());
 	uint32_t id = 0;
 	{
 		MutexLock lock(registry_mutex);
@@ -94,26 +153,34 @@ uint32_t RenderingDeviceProbe::register_workload(const char *p_label, const char
 		if (found) {
 			id = found->value;
 		} else {
-			Entry entry;
-			entry.label = String::utf8(label) + "|" + String(p_type) + "#" + itos(ordinal);
-			entries.push_back(entry);
-			id = entries.size();
-			key_to_id.insert(key, id);
-			registry_dirty = true;
+			String name = String::utf8(label) + "|" + String(p_type);
+			if (!p_detail.is_empty()) {
+				name += "[" + p_detail + "]";
+			}
+			name += "#" + itos(ordinal);
+			id = _register_key(key, name);
 		}
 	}
-	const uint32_t seq = recorded_seq.increment();
-	ring_id[seq & (RING_SIZE - 1)].set(id);
-	ring_frame[seq & (RING_SIZE - 1)].set(frame.get());
-	return seq;
+	return _next_seq(p_queue, id);
 }
 
-uint32_t RenderingDeviceProbe::_id_of(uint32_t p_seq) const {
-	return p_seq == 0 ? 0 : ring_id[p_seq & (RING_SIZE - 1)].get();
+uint32_t RenderingDeviceProbe::register_named(const String &p_name, uint32_t p_queue) {
+	const CharString name = p_name.utf8();
+	const uint64_t key = fnv(fnv(14695981039346656037ULL, "named:"), name.get_data());
+	uint32_t id = 0;
+	{
+		MutexLock lock(registry_mutex);
+		id = _register_key(key, p_name);
+	}
+	return _next_seq(p_queue, id);
 }
 
-String RenderingDeviceProbe::_label_of(uint32_t p_seq) {
-	const uint32_t id = _id_of(p_seq);
+uint32_t RenderingDeviceProbe::_id_of(uint32_t p_queue, uint32_t p_seq) const {
+	return p_seq == 0 ? 0 : ring_id[p_queue][p_seq & (RING_SIZE - 1)].get();
+}
+
+String RenderingDeviceProbe::_label_of(uint32_t p_queue, uint32_t p_seq) {
+	const uint32_t id = _id_of(p_queue, p_seq);
 	if (id == 0) {
 		return "";
 	}
@@ -121,12 +188,12 @@ String RenderingDeviceProbe::_label_of(uint32_t p_seq) {
 	return id <= entries.size() ? entries[id - 1].label : String("?");
 }
 
-String RenderingDeviceProbe::_describe(uint32_t p_seq) {
-	return vformat("seq=%d frame=%d id=%d %s", p_seq, ring_frame[p_seq & (RING_SIZE - 1)].get(), _id_of(p_seq), _label_of(p_seq));
+String RenderingDeviceProbe::_describe(uint32_t p_queue, uint32_t p_seq) {
+	return vformat("seq=%d frame=%d id=%d %s", p_seq, ring_frame[p_queue][p_seq & (RING_SIZE - 1)].get(), _id_of(p_queue, p_seq), _label_of(p_queue, p_seq));
 }
 
 // The workloads that were started but have not been confirmed finished: end < seq <= begin.
-String RenderingDeviceProbe::_in_flight_text(uint32_t p_begin, uint32_t p_end) {
+String RenderingDeviceProbe::_in_flight_text(uint32_t p_queue, uint32_t p_begin, uint32_t p_end) {
 	String text;
 	const int32_t count = (int32_t)(p_begin - p_end);
 	if (count <= 0) {
@@ -135,19 +202,19 @@ String RenderingDeviceProbe::_in_flight_text(uint32_t p_begin, uint32_t p_end) {
 	text = vformat("in flight (%d, oldest first; the GPU is in the first one unless they overlap): ", count);
 	const int32_t shown = MIN(count, 8);
 	for (int32_t i = 1; i <= shown; i++) {
-		text += (i > 1 ? " ; " : "") + _describe(p_end + (uint32_t)i);
+		text += (i > 1 ? " ; " : "") + _describe(p_queue, p_end + (uint32_t)i);
 	}
 	if (count > shown) {
 		text += vformat(" ; ... %d more", count - shown);
 	}
 	const uint32_t after = p_begin + 1;
-	if (after != 0 && (int32_t)(recorded_seq.get() - p_begin) > 0) {
-		text += " ; next recorded: " + _describe(after);
+	if (after != 0 && (int32_t)(recorded_seq[p_queue].get() - p_begin) > 0) {
+		text += " ; next recorded: " + _describe(p_queue, after);
 	}
 	return text;
 }
 
-void RenderingDeviceProbe::_write_row(const char *p_event, uint32_t p_begin, uint32_t p_end, const String &p_detail) {
+void RenderingDeviceProbe::_write_row(const char *p_event, uint32_t p_queue, uint32_t p_begin, uint32_t p_end, const String &p_detail) {
 	MutexLock lock(file_mutex);
 	if (trail.is_null()) {
 		return;
@@ -155,10 +222,10 @@ void RenderingDeviceProbe::_write_row(const char *p_event, uint32_t p_begin, uin
 	const double unix_time = Time::get_singleton()->get_unix_time_from_system();
 	const int milliseconds = (int)((unix_time - Math::floor(unix_time)) * 1000.0);
 	const String wall = Time::get_singleton()->get_datetime_string_from_unix_time((int64_t)unix_time) + vformat(".%03dZ", milliseconds);
-	const String line = vformat("%d,%s,%d,%d,0,%d,%s,%d,%s,%s,%d,%d,%d,%s\n",
-			(int64_t)OS::get_singleton()->get_ticks_usec(), wall, pid, ring_frame[p_begin & (RING_SIZE - 1)].get(),
-			_id_of(p_begin), csv(_label_of(p_begin)), _id_of(p_end), csv(_label_of(p_end)), String(p_event),
-			p_begin, p_end, recorded_seq.get(), csv(p_detail));
+	const String line = vformat("%d,%s,%d,%d,%d,%d,%s,%d,%s,%s,%d,%d,%d,%s\n",
+			(int64_t)OS::get_singleton()->get_ticks_usec(), wall, pid, ring_frame[p_queue][p_begin & (RING_SIZE - 1)].get(), (int)p_queue,
+			_id_of(p_queue, p_begin), csv(_label_of(p_queue, p_begin)), _id_of(p_queue, p_end), csv(_label_of(p_queue, p_end)), String(p_event),
+			p_begin, p_end, recorded_seq[p_queue].get(), csv(p_detail));
 	trail->store_string(line);
 	trail->flush();
 }
@@ -183,30 +250,50 @@ void RenderingDeviceProbe::_thread_func(void *p_self) {
 }
 
 void RenderingDeviceProbe::_run() {
-	uint32_t last_begin = 0;
-	uint32_t last_end = 0;
-	uint64_t last_change = OS::get_singleton()->get_ticks_msec();
-	uint64_t last_heartbeat = 0;
-	uint64_t last_stall_row = 0;
+	uint32_t last_begin[QUEUE_COUNT] = {};
+	uint32_t last_end[QUEUE_COUNT] = {};
+	uint64_t last_change[QUEUE_COUNT] = {};
+	uint64_t last_heartbeat[QUEUE_COUNT] = {};
+	uint64_t last_stall_row[QUEUE_COUNT] = {};
+	bool stall_printed[QUEUE_COUNT] = {};
+	for (uint32_t q = 0; q < QUEUE_COUNT; q++) {
+		last_change[q] = OS::get_singleton()->get_ticks_msec();
+	}
 	while (!exit_thread.is_set()) {
 		OS::get_singleton()->delay_usec(20000);
-		const uint32_t begin = marker_memory[0];
-		const uint32_t end = marker_memory[16];
 		const uint64_t now = OS::get_singleton()->get_ticks_msec();
-		if (begin != last_begin || end != last_end) {
-			last_begin = begin;
-			last_end = end;
-			last_change = now;
-			last_heartbeat = now;
-			_write_row("change", begin, end, "");
-		} else if (now - last_heartbeat >= 1000) {
-			last_heartbeat = now;
-			_write_row("heartbeat", begin, end, "");
+		if (lost_flag.get() == 0) {
+			// D3D12: a removed device is found here (DRED text); Vulkan finds it in the queue submit and returns an empty string.
+			const String removed = driver->probe_device_removed_report();
+			if (!removed.is_empty()) {
+				print_error("PROBE device removed: " + removed);
+				on_device_lost("device removed (watchdog)");
+			}
 		}
-		// Work was recorded that the GPU has not retired and nothing moved for half a second: a stall (not yet a lost device).
-		if ((int32_t)(recorded_seq.get() - end) > 0 && now - last_change > 500 && now - last_stall_row >= 500) {
-			last_stall_row = now;
-			_write_row("STALL", begin, end, _in_flight_text(begin, end));
+		for (uint32_t q = 0; q < QUEUE_COUNT; q++) {
+			const uint32_t begin = marker_memory[q * QUEUE_WORDS];
+			const uint32_t end = marker_memory[q * QUEUE_WORDS + 16];
+			if (begin != last_begin[q] || end != last_end[q]) {
+				last_begin[q] = begin;
+				last_end[q] = end;
+				last_change[q] = now;
+				last_heartbeat[q] = now;
+				stall_printed[q] = false;
+				_write_row("change", q, begin, end, "");
+			} else if (now - last_heartbeat[q] >= 1000) {
+				last_heartbeat[q] = now;
+				_write_row("heartbeat", q, begin, end, "");
+			}
+			// Work was recorded that the GPU has not retired and nothing moved for half a second: a stall (not yet a lost device).
+			if ((int32_t)(recorded_seq[q].get() - end) > 0 && now - last_change[q] > 500 && now - last_stall_row[q] >= 500) {
+				last_stall_row[q] = now;
+				const String text = _in_flight_text(q, begin, end);
+				_write_row("STALL", q, begin, end, text);
+				if (!stall_printed[q]) {
+					stall_printed[q] = true;
+					print_error(vformat("PROBE STALL queue %d (%s): no marker moved for %d ms. begin=%d end=%d recorded=%d. %s", (int)q, queue_name(q), (int)(now - last_change[q]), begin, end, recorded_seq[q].get(), text));
+				}
+			}
 		}
 		if (registry_dirty && now - last_marker_json_ms >= 1000) {
 			last_marker_json_ms = now;
@@ -215,13 +302,55 @@ void RenderingDeviceProbe::_run() {
 	}
 }
 
+// Prints, to the engine log (which is flushed for error lines), the workloads that were sent to the GPU and never
+// executed ("started, not finished" and "sent, not started") and the ones that did execute, each with its name.
+void RenderingDeviceProbe::_print_lost_report(uint32_t p_queue, uint32_t p_begin, uint32_t p_end, const char *p_where) {
+	const uint32_t recorded = recorded_seq[p_queue].get();
+	print_error(vformat("PROBE LOST queue %d (%s) at %s: GPU reached seq %d (begin marker), finished seq %d (end marker), CPU recorded up to seq %d; frame %d.",
+			(int)p_queue, queue_name(p_queue), p_where, p_begin, p_end, recorded, ring_frame[p_queue][p_begin & (RING_SIZE - 1)].get()));
+	const int32_t started = (int32_t)(p_begin - p_end);
+	const int32_t sent = (int32_t)(recorded - p_begin);
+	print_error(vformat("PROBE LOST queue %d: NOT EXECUTED = %d started but not finished (the GPU is stuck in the first of these), %d sent but never started.", (int)p_queue, MAX(started, 0), MAX(sent, 0)));
+	uint32_t listed = 0;
+	for (int32_t i = 1; i <= started && listed < 64; i++, listed++) {
+		print_error(vformat("PROBE LOST queue %d STARTED-NOT-FINISHED: %s", (int)p_queue, _describe(p_queue, p_end + (uint32_t)i)));
+	}
+	for (int32_t i = 1; i <= sent && listed < 64; i++, listed++) {
+		print_error(vformat("PROBE LOST queue %d SENT-NOT-STARTED: %s", (int)p_queue, _describe(p_queue, p_begin + (uint32_t)i)));
+	}
+	if (started + sent > 64) {
+		print_error(vformat("PROBE LOST queue %d: ... %d more not shown", (int)p_queue, started + sent - 64));
+	}
+	for (uint32_t i = 0; i < 24 && i <= p_end && p_end - i != 0; i++) {
+		print_error(vformat("PROBE LOST queue %d EXECUTED (newest first): %s", (int)p_queue, _describe(p_queue, p_end - i)));
+	}
+}
+
 void RenderingDeviceProbe::on_device_lost(const char *p_where) {
 	if (lost_flag.get() != 0) {
 		return;
 	}
 	lost_flag.set(1);
-	const uint32_t begin = marker_memory[0];
-	const uint32_t end = marker_memory[16];
-	_write_row("HANG", begin, end, String("device lost at ") + p_where + ": " + _in_flight_text(begin, end));
+	for (uint32_t q = 0; q < QUEUE_COUNT; q++) {
+		const uint32_t begin = marker_memory[q * QUEUE_WORDS];
+		const uint32_t end = marker_memory[q * QUEUE_WORDS + 16];
+		_write_row("HANG", q, begin, end, String("device lost at ") + p_where + ": " + _in_flight_text(q, begin, end));
+		_print_lost_report(q, begin, end, p_where);
+	}
 	_write_markers_json();
+}
+
+bool RenderingDeviceProbe::selftest_take(const String &p_label) {
+	if (selftest_label.is_empty() || selftest_fired.get() != 0) {
+		return false;
+	}
+	bool match = p_label == selftest_label;
+	if (!match && selftest_label.ends_with("*")) {
+		match = p_label.begins_with(selftest_label.left(selftest_label.length() - 1));
+	}
+	if (!match || OS::get_singleton()->get_ticks_msec() - start_msec < (uint64_t)selftest_delay_seconds * 1000) {
+		return false;
+	}
+	selftest_fired.set(1);
+	return true;
 }

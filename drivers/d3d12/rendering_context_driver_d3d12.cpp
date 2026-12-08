@@ -34,6 +34,7 @@
 #include "core/config/project_settings.h"
 #include "core/string/ustring.h"
 #include "core/templates/local_vector.h"
+#include "servers/rendering/rendering_device_probe.h"
 
 GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wnon-virtual-dtor")
 GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wnon-virtual-dtor")
@@ -54,6 +55,7 @@ using Microsoft::WRL::ComPtr;
 // Note: symbols are not available in MinGW and old MSVC import libraries.
 // GUID values from https://github.com/microsoft/DirectX-Headers/blob/7a9f4d06911d30eecb56a4956dab29dcca2709ed/include/directx/d3d12.idl#L5877-L5881
 const GUID CLSID_D3D12DebugGodot = { 0xf2352aeb, 0xdd84, 0x49fe, { 0xb9, 0x7b, 0xa9, 0xdc, 0xfd, 0xcc, 0x1b, 0x4f } };
+const GUID CLSID_D3D12DeviceRemovedExtendedDataGodot = { 0x4a75bbc4, 0x9ff4, 0x4ad8, { 0x9f, 0x18, 0xab, 0xae, 0x84, 0xdc, 0x5f, 0xf2 } };
 const GUID CLSID_D3D12SDKConfigurationGodot = { 0x7cda6aca, 0xa03e, 0x49c8, { 0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce } };
 
 #ifdef PIX_ENABLED
@@ -119,6 +121,27 @@ Error RenderingContextDriverD3D12::_init_device_factory() {
 		// If both calls failed, device factory is going to be nullptr, and D3D12CreateDevice is going to be used as fallback.
 	}
 	return OK;
+}
+
+void RenderingContextDriverD3D12::_probe_enable_dred() {
+	ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> dred_settings;
+	HRESULT res = E_FAIL;
+	if (device_factory) {
+		res = device_factory->GetConfigurationInterface(CLSID_D3D12DeviceRemovedExtendedDataGodot, IID_PPV_ARGS(&dred_settings));
+	} else if (lib_d3d12 != nullptr) {
+		PFN_D3D12_GET_DEBUG_INTERFACE d3d_D3D12GetDebugInterface = (PFN_D3D12_GET_DEBUG_INTERFACE)(void *)GetProcAddress(lib_d3d12, "D3D12GetDebugInterface");
+		if (d3d_D3D12GetDebugInterface != nullptr) {
+			res = d3d_D3D12GetDebugInterface(IID_PPV_ARGS(&dred_settings));
+		}
+	}
+	if (SUCCEEDED(res) && dred_settings) {
+		dred_settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+		dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+		dred_settings->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+		print_line("PROBE D3D12: DRED enabled (auto-breadcrumbs, page-fault data, breadcrumb contexts).");
+	} else {
+		print_line(vformat("PROBE D3D12: DRED could not be enabled (0x%08x); the marker trail still works.", (uint32_t)res));
+	}
 }
 
 Error RenderingContextDriverD3D12::_initialize_debug_layers() {
@@ -221,6 +244,10 @@ Error RenderingContextDriverD3D12::initialize() {
 	if (use_validation_layers()) {
 		err = _initialize_debug_layers();
 		ERR_FAIL_COND_V(err != OK, ERR_CANT_CREATE);
+	}
+
+	if (RenderingDeviceProbe::markers_enabled) {
+		_probe_enable_dred();
 	}
 
 	err = _initialize_devices();

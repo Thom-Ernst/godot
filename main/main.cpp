@@ -666,6 +666,8 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--probe-markers", "Opt-in GPU breadcrumb markers around every recorded GPU workload, with a watchdog trail file per process. Vulkan only.\n");
 	print_help_option("--probe-labels", "Opt-in: keep the GPU debug labels (VK_EXT_debug_utils) without --verbose.\n");
 	print_help_option("--probe-dir <path>", "Folder for the probe files (default: <executable folder>/probe).\n");
+	print_help_option("--probe-selftest-hang=<label>", "Probe self-test: inject a never-ending compute dispatch under the given pass label (needs --probe-markers). THIS HANGS THE GPU on purpose.\n");
+	print_help_option("--probe-selftest-after=<seconds>", "Seconds after start before the self-test hang may be injected (default 30).\n");
 #if defined(DEBUG_ENABLED) || defined(TOOLS_ENABLED)
 	print_help_option("--remote-debug <uri>", "Remote debug (<protocol>://<host/IP>[:<port>], e.g. tcp://127.0.0.1:6007).\n");
 #endif
@@ -1377,6 +1379,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			RenderingDeviceProbe::labels_enabled = true;
 		} else if (arg == "--probe-labels") {
 			RenderingDeviceProbe::labels_enabled = true;
+		} else if (arg.begins_with("--probe-selftest-hang=")) {
+			RenderingDeviceProbe::selftest_label = arg.substr(String("--probe-selftest-hang=").length());
+		} else if (arg.begins_with("--probe-selftest-after=")) {
+			RenderingDeviceProbe::selftest_delay_seconds = (uint32_t)arg.substr(String("--probe-selftest-after=").length()).to_int();
 		} else if (arg == "--probe-dir") {
 			if (N) {
 				RenderingDeviceProbe::directory = N->get();

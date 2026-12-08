@@ -879,7 +879,20 @@ Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data
 	region.src_offset = transfer_worker_offset;
 	region.dst_offset = 0;
 	region.size = p_data.size();
+	RenderingDeviceProbe *probe = RenderingDeviceProbe::get_singleton();
+	uint32_t probe_seq = 0;
+	if (probe != nullptr) {
+		int probe_bits = 0;
+		while (probe_bits < 40 && ((uint64_t)1 << probe_bits) < (uint64_t)p_data.size()) {
+			probe_bits++;
+		}
+		probe_seq = probe->register_named(vformat("TransferWorker[%d] buffer upload, up to 2^%d bytes", (int)transfer_worker->index, probe_bits), 1);
+		driver->command_probe_marker(transfer_worker->command_buffer, probe_seq, false, 1);
+	}
 	driver->command_copy_buffer(transfer_worker->command_buffer, transfer_worker->staging_buffer, p_buffer->driver_id, region);
+	if (probe != nullptr) {
+		driver->command_probe_marker(transfer_worker->command_buffer, probe_seq, true, 1);
+	}
 
 	_release_transfer_worker(transfer_worker);
 
@@ -2211,7 +2224,16 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 					copy_region.texture_subresource.layer = p_layer;
 					copy_region.texture_offset = Vector3i(0, 0, z);
 					copy_region.texture_region_size = Vector3i(logic_width, logic_height, 1);
+					RenderingDeviceProbe *probe = RenderingDeviceProbe::get_singleton();
+					uint32_t probe_seq = 0;
+					if (probe != nullptr) {
+						probe_seq = probe->register_named(vformat("TransferWorker[%d] texture upload format=%d %dx%d mip=%d", (int)transfer_worker->index, (int)texture->format, (int)logic_width, (int)logic_height, (int)mm_i), 1);
+						driver->command_probe_marker(transfer_worker->command_buffer, probe_seq, false, 1);
+					}
 					driver->command_copy_buffer_to_texture(transfer_worker->command_buffer, transfer_worker->staging_buffer, texture->driver_id, p_dst_layout, copy_region);
+					if (probe != nullptr) {
+						driver->command_probe_marker(transfer_worker->command_buffer, probe_seq, true, 1);
+					}
 				}
 
 				staging_local_offset += to_allocate;
@@ -5704,6 +5726,12 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 
 	draw_list.state.pipeline = p_render_pipeline;
 
+	if (RenderingDeviceProbe::get_singleton() != nullptr) {
+		// GPU-hang probe: the list's name when it carries no label.
+		const Shader *probe_shader = shader_owner.get_or_null(pipeline->shader);
+		RenderingDeviceProbe::note_shader(probe_shader != nullptr ? probe_shader->name : String());
+	}
+
 	draw_graph.add_draw_list_bind_pipeline(pipeline->driver_id, pipeline->stage_bits);
 
 	if (draw_list.state.pipeline_shader != pipeline->shader) {
@@ -6680,6 +6708,12 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 
 	compute_list.state.pipeline = p_compute_pipeline;
 
+	if (RenderingDeviceProbe::get_singleton() != nullptr) {
+		// GPU-hang probe: the list's name when it carries no label.
+		const Shader *probe_shader = shader_owner.get_or_null(pipeline->shader);
+		RenderingDeviceProbe::note_shader(probe_shader != nullptr ? probe_shader->name : String());
+	}
+
 	draw_graph.add_compute_list_bind_pipeline(pipeline->driver_id);
 
 	if (compute_list.state.pipeline_shader != pipeline->shader) {
@@ -7257,6 +7291,11 @@ RenderingDevice::TransferWorker *RenderingDevice::_acquire_transfer_worker(uint3
 		// Begin the command buffer if the worker wasn't recording yet.
 		driver->command_buffer_begin(transfer_worker->command_buffer);
 		transfer_worker->recording = true;
+		if (RenderingDeviceProbe *probe = RenderingDeviceProbe::get_singleton()) {
+			const uint32_t probe_seq = probe->register_named(vformat("TransferWorker[%d] command buffer start", (int)transfer_worker->index), 1);
+			driver->command_probe_marker(transfer_worker->command_buffer, probe_seq, false, 1);
+			driver->command_probe_marker(transfer_worker->command_buffer, probe_seq, true, 1);
+		}
 	}
 
 	return transfer_worker;
@@ -7272,6 +7311,11 @@ void RenderingDevice::_release_transfer_worker(TransferWorker *p_transfer_worker
 }
 
 void RenderingDevice::_end_transfer_worker(TransferWorker *p_transfer_worker) {
+	if (RenderingDeviceProbe *probe = RenderingDeviceProbe::get_singleton()) {
+		const uint32_t probe_seq = probe->register_named(vformat("TransferWorker[%d] command buffer end (all its copies finished)", (int)p_transfer_worker->index), 1);
+		driver->command_probe_marker(p_transfer_worker->command_buffer, probe_seq, false, 1);
+		driver->command_probe_marker(p_transfer_worker->command_buffer, probe_seq, true, 1);
+	}
 	driver->command_buffer_end(p_transfer_worker->command_buffer);
 	p_transfer_worker->recording = false;
 }
@@ -7815,11 +7859,78 @@ void RenderingDevice::_draw_command_begin_label(String p_label_name, const Color
 void RenderingDevice::draw_command_begin_label(const Span<char> p_label_name, const Color &p_color) {
 	ERR_RENDER_THREAD_GUARD();
 
-	if (!context->is_debug_utils_enabled()) {
+	if (!context->is_debug_utils_enabled() && !RenderingDeviceProbe::markers_enabled) {
 		return;
 	}
 
 	draw_graph.begin_label(p_label_name, p_color);
+
+	if (RenderingDeviceProbe::get_singleton() != nullptr && RenderingDeviceProbe::get_singleton()->selftest_take(String::utf8(p_label_name.ptr(), p_label_name.size()))) {
+		_probe_inject_hang();
+	}
+}
+
+// GPU-hang probe self-test (D5, --probe-selftest-hang=<label>): records one compute list that does not finish in any
+// useful time, under the label that is current right now, so the GPU hangs inside a pass whose name is known. The probe
+// trail and the device-lost report must name that pass. Runs on the render thread, once, inside draw_command_begin_label.
+// WARNING: this deliberately hangs the GPU until the OS resets it. It is never started without the flag.
+void RenderingDevice::_probe_inject_hang() {
+	RenderingDeviceProbe *probe = RenderingDeviceProbe::get_singleton();
+	if (draw_list.active || compute_list.active || raytracing_list.active) {
+		// Cannot open a list while another is recording: try again at the next matching label.
+		probe->selftest_retry();
+		return;
+	}
+	// The loop ends only when its counter wraps around (limit is read from a zero-filled buffer, so the compiler cannot
+	// fold it), after 2^32 iterations each of which writes to memory: far beyond the OS timeout.
+	static const char *source =
+			"#version 450\n"
+			"layout(local_size_x = 1) in;\n"
+			"layout(set = 0, binding = 0, std430) buffer ProbeBuffer { uint data[]; } probe_buffer;\n"
+			"void main() {\n"
+			"\tuint limit = probe_buffer.data[1];\n"
+			"\tuint acc = probe_buffer.data[2] + gl_GlobalInvocationID.x;\n"
+			"\tfor (uint i = 1u; i != limit; i++) {\n"
+			"\t\tacc = acc * 1664525u + 1013904223u;\n"
+			"\t\tprobe_buffer.data[0] = acc;\n"
+			"\t}\n"
+			"\tprobe_buffer.data[3] = acc;\n"
+			"}\n";
+	String error;
+	const Vector<uint8_t> spirv = shader_compile_spirv_from_source(SHADER_STAGE_COMPUTE, String(source), SHADER_LANGUAGE_GLSL, &error, false);
+	if (spirv.is_empty()) {
+		print_error("PROBE SELFTEST: cannot compile the hang shader: " + error);
+		return;
+	}
+	Vector<ShaderStageSPIRVData> stages;
+	ShaderStageSPIRVData stage;
+	stage.shader_stage = SHADER_STAGE_COMPUTE;
+	stage.spirv = spirv;
+	stages.push_back(stage);
+	const Vector<uint8_t> binary = shader_compile_binary_from_spirv(stages, "ProbeSelftestHang");
+	const RID shader = shader_create_from_bytecode(binary);
+	const RID pipeline = shader.is_valid() ? compute_pipeline_create(shader) : RID();
+	Vector<uint8_t> zeros;
+	zeros.resize(16);
+	zeros.fill(0);
+	const RID buffer = storage_buffer_create(16, zeros);
+	Uniform uniform;
+	uniform.uniform_type = UNIFORM_TYPE_STORAGE_BUFFER;
+	uniform.binding = 0;
+	uniform.append_id(buffer);
+	Vector<Uniform> uniforms;
+	uniforms.push_back(uniform);
+	const RID uniform_set = pipeline.is_valid() && buffer.is_valid() ? uniform_set_create(uniforms, shader, 0) : RID();
+	if (!uniform_set.is_valid()) {
+		print_error("PROBE SELFTEST: cannot build the hang pipeline; nothing injected.");
+		return;
+	}
+	print_error("PROBE SELFTEST: injecting a never-ending compute dispatch NOW (this hangs the GPU until the OS resets it).");
+	const ComputeListID list = compute_list_begin();
+	compute_list_bind_compute_pipeline(list, pipeline);
+	compute_list_bind_uniform_set(list, uniform_set, 0);
+	compute_list_dispatch(list, 1, 1, 1);
+	compute_list_end();
 }
 
 #ifndef DISABLE_DEPRECATED
@@ -8121,7 +8232,15 @@ void RenderingDevice::_end_frame() {
 	GodotProfileZoneGroupedFirst(_profile_zone, "_submit_transfer_workers");
 	_submit_transfer_workers(command_buffer);
 	GodotProfileZoneGrouped(_profile_zone, "_submit_transfer_barriers");
-	_submit_transfer_barriers(command_buffer);
+	if (RenderingDeviceProbe *probe = RenderingDeviceProbe::get_singleton()) {
+		// GPU-hang probe: the first thing the main queue runs for this frame, after it waited for the transfer queue's semaphores.
+		const uint32_t probe_seq = probe->register_named("Frame start: transfer barriers (the main queue has waited for the transfer queue before this)", 0);
+		driver->command_probe_marker(command_buffer, probe_seq, false, 0);
+		_submit_transfer_barriers(command_buffer);
+		driver->command_probe_marker(command_buffer, probe_seq, true, 0);
+	} else {
+		_submit_transfer_barriers(command_buffer);
+	}
 
 	GodotProfileZoneGrouped(_profile_zone, "draw_graph.end");
 	draw_graph.end(RENDER_GRAPH_REORDER == 1, RENDER_GRAPH_FULL_BARRIERS == 1, command_buffer, frames[frame].command_buffer_pool);

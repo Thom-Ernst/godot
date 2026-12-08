@@ -52,6 +52,7 @@ class RenderingContextDriverD3D12 : public RenderingContextDriver {
 
 	Error _init_device_factory();
 	Error _initialize_debug_layers();
+	void _probe_enable_dred(); // GPU-hang probe (--probe-markers): DRED auto-breadcrumbs, page-fault data and breadcrumb contexts.
 	Error _create_dxgi_factory();
 	Error _initialize_devices();
 
