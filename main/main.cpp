@@ -1109,6 +1109,15 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		args.push_back(arg);
 	}
 
+	// GPU-hang probe: the same switches through the environment, for tools that start the engine with a fixed command line.
+	if (OS::get_singleton()->get_environment("EAWR_PROBE_MARKERS") == "1") {
+		RenderingDeviceProbe::markers_enabled = true;
+		RenderingDeviceProbe::labels_enabled = true;
+	}
+	if (!OS::get_singleton()->get_environment("EAWR_PROBE_DIR").is_empty()) {
+		RenderingDeviceProbe::directory = OS::get_singleton()->get_environment("EAWR_PROBE_DIR");
+	}
+
 	List<String>::Element *I = args.front();
 
 	while (I) {
