@@ -127,6 +127,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 		// Debug device fault.
 		PFN_vkGetDeviceFaultInfoEXT GetDeviceFaultInfoEXT = nullptr;
 
+		// Probe markers (VK_AMD_buffer_marker).
+		PFN_vkCmdWriteBufferMarkerAMD CmdWriteBufferMarkerAMD = nullptr;
+
 		// Raytracing extensions.
 		PFN_vkCreateAccelerationStructureKHR CreateAccelerationStructureKHR = nullptr;
 		PFN_vkDestroyAccelerationStructureKHR DestroyAccelerationStructureKHR = nullptr;
@@ -227,6 +230,8 @@ private:
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// It's a circular buffer.
 	BufferID breadcrumb_buffer;
+	BufferID probe_marker_buffer;
+	volatile uint32_t *probe_marker_ptr = nullptr;
 	uint32_t breadcrumb_offset = 0u;
 	uint32_t breadcrumb_id = 0u;
 #endif
@@ -773,6 +778,9 @@ public:
 	/**** DEBUG *****/
 	/****************/
 	virtual void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override final;
+	virtual void command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end) override final;
+	virtual const volatile uint32_t *probe_marker_memory() const override final;
+	virtual String probe_marker_mechanism() const override final { return device_functions.CmdWriteBufferMarkerAMD != nullptr ? String("vkCmdWriteBufferMarkerAMD (VK_AMD_buffer_marker): begin at top of pipe, end at bottom of pipe") : String("vkCmdFillBuffer fallback (no VK_AMD_buffer_marker): end marker behind a full barrier"); }
 	void print_lost_device_info();
 	void on_device_lost() const;
 	static String get_vulkan_result(VkResult err);

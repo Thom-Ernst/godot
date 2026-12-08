@@ -37,6 +37,7 @@
 #include "core/version.h"
 #include "drivers/vulkan/rendering_device_driver_vulkan.h"
 #include "drivers/vulkan/vulkan_hooks.h"
+#include "servers/rendering/rendering_device_probe.h"
 
 #ifndef DEV_ENABLED
 #include "core/os/os.h"
@@ -454,7 +455,7 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 #ifdef DEV_ENABLED
 	bool want_debug_utils = true;
 #else
-	bool want_debug_utils = OS::get_singleton()->is_stdout_verbose();
+	bool want_debug_utils = OS::get_singleton()->is_stdout_verbose() || RenderingDeviceProbe::labels_enabled;
 #endif
 	if (want_debug_utils) {
 		_register_requested_instance_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME, false);
@@ -916,6 +917,14 @@ Error RenderingContextDriverVulkan::initialize() {
 
 	err = _initialize_instance();
 	ERR_FAIL_COND_V(err != OK, err);
+
+	if (RenderingDeviceProbe::markers_enabled) {
+		String extensions;
+		for (const CharString &name : enabled_instance_extension_names) {
+			extensions += String::utf8(name.get_data()) + " ";
+		}
+		print_line("PROBE vulkan instance extensions enabled: " + extensions);
+	}
 
 	err = _initialize_devices();
 	ERR_FAIL_COND_V(err != OK, err);

@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "rendering_device.h"
+#include "servers/rendering/rendering_device_probe.h"
 #include "rendering_device.compat.inc"
 
 #include "core/config/engine.h"
@@ -8065,6 +8066,9 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	// Begin recording on the frame's command buffers.
 	GodotProfileZoneGrouped(_profile_zone, "driver->begin_segment");
 	driver->begin_segment(frame, frames_drawn++);
+	if (RenderingDeviceProbe::get_singleton() != nullptr) {
+		RenderingDeviceProbe::get_singleton()->set_frame(frames_drawn);
+	}
 	GodotProfileZoneGrouped(_profile_zone, "driver->command_buffer_begin");
 	driver->command_buffer_begin(frames[frame].command_buffer);
 
@@ -8596,6 +8600,11 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		}
 	}
 
+	// Opt-in GPU breadcrumb markers (--probe-markers).
+	if (RenderingDeviceProbe::markers_enabled) {
+		RenderingDeviceProbe::start(driver, driver->probe_marker_mechanism(), device.name, driver->get_api_version());
+	}
+
 	// Find the best method available for VRS on the current hardware.
 	_vrs_detect_method();
 
@@ -8865,6 +8874,8 @@ void RenderingDevice::finalize() {
 		// Wait for all frames to have finished rendering.
 		_flush_and_stall_for_all_frames(false);
 	}
+
+	RenderingDeviceProbe::stop();
 
 	// Wait for transfer workers to finish.
 	_submit_transfer_workers();

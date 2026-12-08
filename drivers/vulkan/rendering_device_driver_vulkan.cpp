@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "rendering_device_driver_vulkan.h"
+#include "servers/rendering/rendering_device_probe.h"
 
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
@@ -605,6 +606,10 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	}
 #endif
 	_register_requested_device_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, false);
+	if (RenderingDeviceProbe::markers_enabled) {
+		// AMD buffer marker: GPU writes into host memory at top / bottom of pipe (probe markers, optional).
+		_register_requested_device_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME, false);
+	}
 
 	{
 		// Debug marker extensions.
@@ -1536,6 +1541,11 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 			device_functions.GetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)functions.GetDeviceProcAddr(vk_device, "vkGetDeviceFaultInfoEXT");
 		}
 
+		// Probe markers: AMD buffer marker, when the driver offers it.
+		if (RenderingDeviceProbe::markers_enabled && enabled_device_extension_names.has(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+			device_functions.CmdWriteBufferMarkerAMD = (PFN_vkCmdWriteBufferMarkerAMD)functions.GetDeviceProcAddr(vk_device, "vkCmdWriteBufferMarkerAMD");
+		}
+
 		// Device raytracing extensions.
 		if (enabled_device_extension_names.has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
 			device_functions.CreateAccelerationStructureKHR = PFN_vkCreateAccelerationStructureKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateAccelerationStructureKHR"));
@@ -1873,6 +1883,22 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	breadcrumb_buffer = buffer_create(2u * sizeof(uint32_t) * BREADCRUMB_BUFFER_ENTRIES, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
 #endif
+
+	if (RenderingDeviceProbe::markers_enabled) {
+		// Host-visible, host-coherent, not host-cached (the readback allocation type), kept mapped for the whole run.
+		// Slot layout: uint32 [0] = last begin value, uint32 [16] = last end value (64-byte stride).
+		probe_marker_buffer = buffer_create(256, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
+		uint8_t *mapped = probe_marker_buffer.id != 0 ? buffer_map(probe_marker_buffer) : nullptr;
+		if (mapped != nullptr) {
+			memset(mapped, 0, 256);
+			probe_marker_ptr = reinterpret_cast<volatile uint32_t *>(mapped);
+		}
+		String extensions;
+		for (const CharString &name : enabled_device_extension_names) {
+			extensions += String::utf8(name.get_data()) + " ";
+		}
+		print_line("PROBE vulkan device extensions enabled: " + extensions);
+	}
 
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 	swappy_frame_pacer_enable = GLOBAL_GET("display/window/frame_pacing/android/enable_frame_pacing");
@@ -6929,6 +6955,33 @@ void RenderingDeviceDriverVulkan::command_insert_breadcrumb(CommandBufferID p_cm
 #endif
 }
 
+const volatile uint32_t *RenderingDeviceDriverVulkan::probe_marker_memory() const {
+	return probe_marker_ptr;
+}
+
+void RenderingDeviceDriverVulkan::command_probe_marker(CommandBufferID p_cmd_buffer, uint32_t p_value, bool p_end) {
+	if (probe_marker_ptr == nullptr) {
+		return;
+	}
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	VkBuffer vk_buffer = ((BufferInfo *)probe_marker_buffer.id)->vk_buffer;
+	const VkDeviceSize offset = p_end ? 64 : 0;
+	if (device_functions.CmdWriteBufferMarkerAMD != nullptr) {
+		// Top of pipe: written when the command processor reaches it. Bottom of pipe: written when all earlier work is done.
+		device_functions.CmdWriteBufferMarkerAMD(command_buffer->vk_command_buffer, p_end ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk_buffer, offset, p_value);
+		return;
+	}
+	// Fallback (no VK_AMD_buffer_marker): a 4-byte fill. The end marker waits for all earlier work with a full barrier.
+	if (p_end) {
+		VkMemoryBarrier barrier = {};
+		barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(command_buffer->vk_command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+	}
+	vkCmdFillBuffer(command_buffer->vk_command_buffer, vk_buffer, offset, sizeof(uint32_t), p_value);
+}
+
 void RenderingDeviceDriverVulkan::on_device_lost() const {
 	if (device_functions.GetDeviceFaultInfoEXT == nullptr) {
 		_err_print_error(FUNCTION_STR, __FILE__, __LINE__, "VK_EXT_device_fault not available.");
@@ -7007,6 +7060,9 @@ void RenderingDeviceDriverVulkan::on_device_lost() const {
 }
 
 void RenderingDeviceDriverVulkan::print_lost_device_info() {
+	if (RenderingDeviceProbe::get_singleton() != nullptr) {
+		RenderingDeviceProbe::get_singleton()->on_device_lost("vkQueueSubmit");
+	}
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	{
 		String error_msg = "Printing last known breadcrumbs in reverse order (last executed first).";
@@ -7489,6 +7545,12 @@ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
 		buffer_free(breadcrumb_buffer);
 	}
 #endif
+
+	if (probe_marker_buffer != BufferID()) {
+		probe_marker_ptr = nullptr;
+		buffer_unmap(probe_marker_buffer);
+		buffer_free(probe_marker_buffer);
+	}
 
 	while (small_allocs_pools.size()) {
 		HashMap<uint32_t, VmaPool>::Iterator E = small_allocs_pools.begin();

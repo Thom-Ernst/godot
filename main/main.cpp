@@ -78,6 +78,7 @@
 #include "servers/movie_writer/movie_writer.h"
 #include "servers/register_server_types.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_device_probe.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/text/text_server.h"
@@ -662,6 +663,9 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--extra-gpu-memory-tracking", "Enables additional memory tracking (see class reference for `RenderingDevice.get_driver_and_device_memory_report()` and linked methods). Currently only implemented for Vulkan. Enabling this feature may cause crashes on some systems due to buggy drivers or bugs in the Vulkan Loader. See https://github.com/godotengine/godot/issues/95967\n");
 	print_help_option("--accurate-breadcrumbs", "Force barriers between breadcrumbs. Useful for narrowing down a command causing GPU resets. Currently only implemented for Vulkan.\n");
 #endif
+	print_help_option("--probe-markers", "Opt-in GPU breadcrumb markers around every recorded GPU workload, with a watchdog trail file per process. Vulkan only.\n");
+	print_help_option("--probe-labels", "Opt-in: keep the GPU debug labels (VK_EXT_debug_utils) without --verbose.\n");
+	print_help_option("--probe-dir <path>", "Folder for the probe files (default: <executable folder>/probe).\n");
 #if defined(DEBUG_ENABLED) || defined(TOOLS_ENABLED)
 	print_help_option("--remote-debug <uri>", "Remote debug (<protocol>://<host/IP>[:<port>], e.g. tcp://127.0.0.1:6007).\n");
 #endif
@@ -1368,6 +1372,19 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		} else if (arg == "--accurate-breadcrumbs") {
 			Engine::singleton->accurate_breadcrumbs = true;
 #endif
+		} else if (arg == "--probe-markers") {
+			RenderingDeviceProbe::markers_enabled = true;
+			RenderingDeviceProbe::labels_enabled = true;
+		} else if (arg == "--probe-labels") {
+			RenderingDeviceProbe::labels_enabled = true;
+		} else if (arg == "--probe-dir") {
+			if (N) {
+				RenderingDeviceProbe::directory = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing probe directory argument, aborting.\n");
+				goto error;
+			}
 		} else if (arg == "--tablet-driver") {
 			if (N) {
 				tablet_driver = N->get();

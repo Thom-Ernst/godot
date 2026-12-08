@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "rendering_device_graph.h"
+#include "servers/rendering/rendering_device_probe.h"
 
 #define PRINT_RENDER_GRAPH 0
 #define FORCE_FULL_ACCESS_BITS 0
@@ -1073,12 +1074,62 @@ void RenderingDeviceGraph::_wait_for_secondary_command_buffer_tasks() {
 	}
 }
 
+static const char *_probe_command_type_name(int p_type) {
+	switch (p_type) {
+		case RenderingDeviceGraph::RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD:
+			return "blas_build";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD:
+			return "tlas_build";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_BUFFER_CLEAR:
+			return "buffer_clear";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_BUFFER_COPY:
+			return "buffer_copy";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_BUFFER_GET_DATA:
+			return "buffer_readback";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_BUFFER_UPDATE:
+			return "buffer_update";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_DRIVER_CALLBACK:
+			return "driver_callback";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_RAYTRACING_LIST:
+			return "raytracing_list";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_COMPUTE_LIST:
+			return "compute_list";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_DRAW_LIST:
+			return "draw_list";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_TEXTURE_CLEAR_COLOR:
+			return "texture_clear";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_TEXTURE_CLEAR_DEPTH_STENCIL:
+			return "depth_clear";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_TEXTURE_COPY:
+			return "texture_copy";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_TEXTURE_GET_DATA:
+			return "texture_readback";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_TEXTURE_RESOLVE:
+			return "texture_resolve";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_TEXTURE_UPDATE:
+			return "texture_update";
+		case RenderingDeviceGraph::RecordedCommand::TYPE_CAPTURE_TIMESTAMP:
+			return "timestamp";
+		default:
+			return "other";
+	}
+}
+
 void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
+	RenderingDeviceProbe *probe = RenderingDeviceProbe::get_singleton();
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const uint32_t command_data_offset = command_data_offsets[command_index];
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
 		_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
+
+		// Opt-in GPU breadcrumb markers (--probe-markers): "begin" before the command, "end" after it.
+		uint32_t probe_seq = 0;
+		if (probe != nullptr) {
+			const char *probe_label = command->label_index >= 0 && (uint32_t)command->label_index < command_label_count ? &command_label_chars[command_label_offsets[command->label_index]] : nullptr;
+			probe_seq = probe->register_workload(probe_label, _probe_command_type_name(command->type));
+			driver->command_probe_marker(r_command_buffer, probe_seq, false);
+		}
 
 		switch (command->type) {
 			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD: {
@@ -1221,6 +1272,10 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				DEV_ASSERT(false && "Unknown recorded command type.");
 				return;
 			}
+		}
+
+		if (probe != nullptr) {
+			driver->command_probe_marker(r_command_buffer, probe_seq, true);
 		}
 	}
 }
@@ -2584,6 +2639,10 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 	if (command_count == 0) {
 		// No commands have been logged, do nothing.
 		return;
+	}
+
+	if (RenderingDeviceProbe::get_singleton() != nullptr) {
+		RenderingDeviceProbe::get_singleton()->begin_frame_graph();
 	}
 
 	thread_local LocalVector<RecordedCommandSort> commands_sorted;
