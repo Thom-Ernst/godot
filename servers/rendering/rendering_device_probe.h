@@ -41,6 +41,42 @@ public:
 	static String selftest_label; // --probe-selftest-hang=<label>: inject a never-ending compute dispatch under that label.
 	static uint32_t selftest_delay_seconds; // --probe-selftest-after=<s>: not before this many seconds after the probe started.
 
+	// ---- Kit s2 switches (one per run, all off by default; with none given nothing below changes the renderer). ----
+	// Parsed in Main::setup from the whole command line, before and after the "--" (the viewer's own arguments).
+	static int cascades; // --probe-cascades 1|2: the directional light uses 1 (orthogonal) or 2 PSSM splits; 0 = as authored.
+	static bool shadow_barrier; // --probe-shadow-barrier: full barrier between consecutive directional-cascade draw lists.
+	static bool prepass_barrier; // --probe-prepass-barrier: full barrier between the depth pre-pass and the first cascade.
+	static bool shadow_nocompress; // --probe-shadow-nocompress: directional shadow atlas created without depth compression.
+	static bool main_depth_nocompress; // --probe-main-depth-nocompress: the main (internal) depth buffer likewise.
+	static String nocompress_mech; // --probe-nocompress-mech auto|ext|storage (default auto).
+	static int shadow_atlas_bits; // --probe-shadow-atlas-format 16|32: forces the directional atlas to D16 or D32; 0 = as authored.
+	static bool graph_log; // --probe-graph-log: once, the render graph's view of the barriers between pre-pass and cascades.
+
+	enum Tag : uint8_t {
+		TAG_NONE = 0,
+		TAG_PREPASS = 1, // The main-depth pre-pass draw list.
+		TAG_CASCADE = 2, // A directional-shadow cascade draw list.
+	};
+	// The renderer notes a tag right before it records a draw list; the render graph takes it when the list ends.
+	static void note_tag(uint8_t p_tag);
+	static uint8_t take_tag();
+	static bool graph_tags_wanted() { return shadow_barrier || prepass_barrier || graph_log; }
+	static bool any_s2() { return cascades != 0 || shadow_barrier || prepass_barrier || shadow_nocompress || main_depth_nocompress || shadow_atlas_bits != 0 || graph_log; }
+
+	// The next texture_create on this thread must create the image without depth compression (consumed by the driver).
+	struct NoCompressScope {
+		NoCompressScope(const char *p_target, bool p_on);
+		~NoCompressScope();
+	};
+	static const char *no_compress_target(); // null when no request is pending.
+
+	// Command-line parsing: returns how many arguments p_arg (and p_next) used: 0 not an s2 switch, 1 or 2.
+	static int parse_s2_argument(const String &p_arg, const String *p_next);
+	static bool is_s2_switch(const String &p_arg, bool *r_takes_value = nullptr);
+	static String s2_summary_line();
+	static String output_directory(); // --probe-dir, else <folder of the executable>/probe.
+	static void print_s2_startup(const String &p_driver_name);
+
 	static RenderingDeviceProbe *get_singleton() { return singleton; }
 	static void start(RenderingDeviceDriver *p_driver, const String &p_mechanism, const String &p_gpu, const String &p_driver_info); // Render thread, once, after the driver is ready.
 	static void stop();

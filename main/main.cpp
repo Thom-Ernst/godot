@@ -667,6 +667,22 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--probe-labels", "Opt-in: keep the GPU debug labels (VK_EXT_debug_utils) without --verbose.\n");
 	print_help_option("--probe-dir <path>", "Folder for the probe files (default: <executable folder>/probe).\n");
 	print_help_option("--probe-selftest-hang=<label>", "Probe self-test: inject a never-ending compute dispatch under the given pass label (needs --probe-markers). THIS HANGS THE GPU on purpose.\n");
+	print_help_option("--probe-cascades <1|2>", "Probe s2: force the directional light to 1 or 2 shadow splits.
+");
+	print_help_option("--probe-shadow-barrier", "Probe s2: full barrier between consecutive directional-cascade draw lists (Vulkan).
+");
+	print_help_option("--probe-prepass-barrier", "Probe s2: full barrier between the depth pre-pass and the first cascade draw list (Vulkan).
+");
+	print_help_option("--probe-shadow-nocompress", "Probe s2: create the directional shadow atlas without depth compression (Vulkan).
+");
+	print_help_option("--probe-main-depth-nocompress", "Probe s2: create the main depth buffer without depth compression (Vulkan).
+");
+	print_help_option("--probe-nocompress-mech <auto|ext|storage>", "Probe s2: how compression is switched off (default auto).
+");
+	print_help_option("--probe-shadow-atlas-format <16|32>", "Probe s2: force the directional shadow atlas to D16 or D32.
+");
+	print_help_option("--probe-graph-log", "Probe s2: once, log the render graph's barriers between the depth pre-pass and the cascades.
+");
 	print_help_option("--probe-selftest-after=<seconds>", "Seconds after start before the self-test hang may be injected (default 30).\n");
 #if defined(DEBUG_ENABLED) || defined(TOOLS_ENABLED)
 	print_help_option("--remote-debug <uri>", "Remote debug (<protocol>://<host/IP>[:<port>], e.g. tcp://127.0.0.1:6007).\n");
@@ -1117,6 +1133,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	if (!OS::get_singleton()->get_environment("EAWR_PROBE_DIR").is_empty()) {
 		RenderingDeviceProbe::directory = OS::get_singleton()->get_environment("EAWR_PROBE_DIR");
 	}
+	// Kit s2 switches: read from the whole command line, also behind the "--" (the viewer's own arguments).
+	for (List<String>::Element *probe_arg = args.front(); probe_arg; probe_arg = probe_arg->next()) {
+		const String *probe_next = probe_arg->next() ? &probe_arg->next()->get() : nullptr;
+		if (RenderingDeviceProbe::parse_s2_argument(probe_arg->get(), probe_next) == 2) {
+			probe_arg = probe_arg->next();
+		}
+	}
 
 	List<String>::Element *I = args.front();
 
@@ -1388,6 +1411,13 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			RenderingDeviceProbe::labels_enabled = true;
 		} else if (arg == "--probe-labels") {
 			RenderingDeviceProbe::labels_enabled = true;
+		} else if (RenderingDeviceProbe::is_s2_switch(arg)) {
+			// Parsed above (before the "--" and after it); consume the value argument of the switches that take one.
+			bool probe_takes_value = false;
+			RenderingDeviceProbe::is_s2_switch(arg, &probe_takes_value);
+			if (probe_takes_value && N) {
+				N = N->next();
+			}
 		} else if (arg.begins_with("--probe-selftest-hang=")) {
 			RenderingDeviceProbe::selftest_label = arg.substr(String("--probe-selftest-hang=").length());
 		} else if (arg.begins_with("--probe-selftest-after=")) {

@@ -20,6 +20,14 @@ String RenderingDeviceProbe::directory;
 String RenderingDeviceProbe::selftest_label;
 uint32_t RenderingDeviceProbe::selftest_delay_seconds = 30;
 RenderingDeviceProbe *RenderingDeviceProbe::singleton = nullptr;
+int RenderingDeviceProbe::cascades = 0;
+bool RenderingDeviceProbe::shadow_barrier = false;
+bool RenderingDeviceProbe::prepass_barrier = false;
+bool RenderingDeviceProbe::shadow_nocompress = false;
+bool RenderingDeviceProbe::main_depth_nocompress = false;
+String RenderingDeviceProbe::nocompress_mech = "auto";
+int RenderingDeviceProbe::shadow_atlas_bits = 0;
+bool RenderingDeviceProbe::graph_log = false;
 
 namespace {
 uint64_t fnv(uint64_t p_hash, const char *p_text) {
@@ -40,7 +48,133 @@ const char *queue_name(uint32_t p_queue) {
 // The first shader a thread binds while it records a draw or compute list (see note_shader).
 thread_local String noted_shader;
 thread_local bool noted_more = false;
+// Kit s2: the tag the renderer set for the next draw list, and the pending "create without compression" request.
+thread_local uint8_t noted_tag = 0;
+thread_local const char *pending_no_compress = nullptr;
 } // namespace
+
+void RenderingDeviceProbe::note_tag(uint8_t p_tag) {
+	noted_tag = p_tag;
+}
+
+uint8_t RenderingDeviceProbe::take_tag() {
+	const uint8_t tag = noted_tag;
+	noted_tag = 0;
+	return tag;
+}
+
+RenderingDeviceProbe::NoCompressScope::NoCompressScope(const char *p_target, bool p_on) {
+	pending_no_compress = p_on ? p_target : nullptr;
+}
+
+RenderingDeviceProbe::NoCompressScope::~NoCompressScope() {
+	pending_no_compress = nullptr;
+}
+
+const char *RenderingDeviceProbe::no_compress_target() {
+	return pending_no_compress;
+}
+
+bool RenderingDeviceProbe::is_s2_switch(const String &p_arg, bool *r_takes_value) {
+	static const char *with_value[] = { "--probe-cascades", "--probe-nocompress-mech", "--probe-shadow-atlas-format" };
+	static const char *without_value[] = { "--probe-shadow-barrier", "--probe-prepass-barrier", "--probe-shadow-nocompress", "--probe-main-depth-nocompress", "--probe-graph-log" };
+	for (const char *name : with_value) {
+		if (p_arg == name || p_arg.begins_with(String(name) + "=")) {
+			if (r_takes_value != nullptr) {
+				*r_takes_value = !p_arg.contains("=");
+			}
+			return true;
+		}
+	}
+	for (const char *name : without_value) {
+		if (p_arg == name) {
+			if (r_takes_value != nullptr) {
+				*r_takes_value = false;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+int RenderingDeviceProbe::parse_s2_argument(const String &p_arg, const String *p_next) {
+	bool takes_value = false;
+	if (!is_s2_switch(p_arg, &takes_value)) {
+		return 0;
+	}
+	String name = p_arg;
+	String value;
+	int used = 1;
+	if (p_arg.contains("=")) {
+		name = p_arg.get_slicec('=', 0);
+		value = p_arg.substr(p_arg.find("=") + 1);
+	} else if (takes_value) {
+		if (p_next != nullptr) {
+			value = *p_next;
+			used = 2;
+		}
+	}
+	if (name == "--probe-cascades") {
+		const int count = value.to_int();
+		if (count == 1 || count == 2) {
+			cascades = count;
+		} else {
+			print_line("PROBE: --probe-cascades needs 1 or 2 (got '" + value + "'); ignored.");
+		}
+	} else if (name == "--probe-shadow-barrier") {
+		shadow_barrier = true;
+	} else if (name == "--probe-prepass-barrier") {
+		prepass_barrier = true;
+	} else if (name == "--probe-shadow-nocompress") {
+		shadow_nocompress = true;
+	} else if (name == "--probe-main-depth-nocompress") {
+		main_depth_nocompress = true;
+	} else if (name == "--probe-nocompress-mech") {
+		if (value == "auto" || value == "ext" || value == "storage") {
+			nocompress_mech = value;
+		} else {
+			print_line("PROBE: --probe-nocompress-mech needs auto, ext or storage (got '" + value + "'); using auto.");
+		}
+	} else if (name == "--probe-shadow-atlas-format") {
+		const int bits = value.to_int();
+		if (bits == 16 || bits == 32) {
+			shadow_atlas_bits = bits;
+		} else {
+			print_line("PROBE: --probe-shadow-atlas-format needs 16 or 32 (got '" + value + "'); ignored.");
+		}
+	} else if (name == "--probe-graph-log") {
+		graph_log = true;
+		labels_enabled = true; // The graph log names the passes, which needs the GPU labels.
+	}
+	return used;
+}
+
+String RenderingDeviceProbe::output_directory() {
+	return directory.is_empty() ? OS::get_singleton()->get_executable_path().get_base_dir().path_join("probe") : directory;
+}
+
+String RenderingDeviceProbe::s2_summary_line() {
+	String line = "PROBE s2 requested:";
+	line += " cascades=" + (cascades == 0 ? String("as_authored") : itos(cascades));
+	line += String(" shadow_barrier=") + (shadow_barrier ? "on" : "off");
+	line += String(" prepass_barrier=") + (prepass_barrier ? "on" : "off");
+	line += String(" shadow_nocompress=") + (shadow_nocompress ? "on" : "off");
+	line += String(" main_depth_nocompress=") + (main_depth_nocompress ? "on" : "off");
+	line += " nocompress_mech=" + nocompress_mech;
+	line += " shadow_atlas_format=" + (shadow_atlas_bits == 0 ? String("as_authored") : "D" + itos(shadow_atlas_bits));
+	line += String(" graph_log=") + (graph_log ? "on" : "off");
+	return line;
+}
+
+void RenderingDeviceProbe::print_s2_startup(const String &p_driver_name) {
+	if (!any_s2()) {
+		return;
+	}
+	print_line(s2_summary_line() + " (driver " + p_driver_name + ")");
+	if (p_driver_name.to_lower() != "vulkan") {
+		print_line("PROBE s2: the barrier, compression and graph-log switches are implemented for the Vulkan driver only; on this driver only --probe-cascades and --probe-shadow-atlas-format act.");
+	}
+}
 
 void RenderingDeviceProbe::start(RenderingDeviceDriver *p_driver, const String &p_mechanism, const String &p_gpu, const String &p_driver_info) {
 	if (!markers_enabled || singleton != nullptr || p_driver == nullptr) {

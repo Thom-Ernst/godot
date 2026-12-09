@@ -35,6 +35,7 @@
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/rendering_device_probe.h"
 #include "servers/rendering/rendering_server_globals.h"
 
 using namespace RendererRD;
@@ -386,6 +387,14 @@ void LightStorage::light_directional_set_shadow_mode(RID p_light, RSE::LightDire
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
 
+	if (RenderingDeviceProbe::cascades != 0) {
+		// GPU-hang probe (--probe-cascades): fewer PSSM splits than authored, never more.
+		if (RenderingDeviceProbe::cascades == 1) {
+			p_mode = RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL;
+		} else if (p_mode == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_4_SPLITS) {
+			p_mode = RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS;
+		}
+	}
 	light->directional_shadow_mode = p_mode;
 	light->version++;
 	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
@@ -2758,13 +2767,19 @@ void LightStorage::update_directional_shadow_atlas() {
 		tf.height = directional_shadow.size;
 		tf.usage_bits = get_shadow_atlas_depth_usage_bits();
 
-		directional_shadow.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		{
+			RenderingDeviceProbe::NoCompressScope probe_no_compress("shadow_atlas", RenderingDeviceProbe::shadow_nocompress);
+			directional_shadow.depth = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		}
 		Vector<RID> fb_tex;
 		fb_tex.push_back(directional_shadow.depth);
 		directional_shadow.fb = RD::get_singleton()->framebuffer_create(fb_tex);
 	}
 }
 void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits) {
+	if (RenderingDeviceProbe::shadow_atlas_bits != 0) {
+		p_16_bits = RenderingDeviceProbe::shadow_atlas_bits == 16; // GPU-hang probe (--probe-shadow-atlas-format).
+	}
 	p_size = Math::nearest_power_of_2_templated(p_size);
 
 	if (directional_shadow.size == p_size && directional_shadow.use_16_bits == p_16_bits) {

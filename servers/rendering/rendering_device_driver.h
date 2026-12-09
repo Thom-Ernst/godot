@@ -852,6 +852,8 @@ public:
 	virtual String probe_device_removed_report() { return String(); }
 	virtual const volatile uint32_t *probe_marker_memory() const { return nullptr; }
 	virtual String probe_marker_mechanism() const { return "none"; }
+	// Kit s2: one line naming a texture (image handle, format, size, usage) for the render graph log; empty by default.
+	virtual String probe_describe_texture(TextureID p_texture) { return String(); }
 
 	/********************/
 	/**** SUBMISSION ****/

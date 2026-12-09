@@ -8724,6 +8724,8 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		RenderingDeviceProbe::start(driver, driver->probe_marker_mechanism(), device.name, driver->get_api_version());
 	}
 
+	RenderingDeviceProbe::print_s2_startup(driver->get_api_name());
+
 	// Find the best method available for VRS on the current hardware.
 	_vrs_detect_method();
 

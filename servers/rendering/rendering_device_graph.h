@@ -828,6 +828,19 @@ private:
 
 	// GPU-hang probe: the first shader each recorded list bound, by command index (only filled with --probe-markers).
 	HashMap<int32_t, String> probe_command_names;
+
+	// GPU-hang probe, kit s2: draw-list tags set by the renderer (RenderingDeviceProbe::Tag), the replay state of the
+	// barrier switches and the one-time graph log.
+	HashMap<int32_t, uint8_t> probe_command_tags;
+	bool probe_seen_prepass = false; // A pre-pass draw list ran this frame and no cascade has followed it yet.
+	bool probe_after_cascade = false; // A cascade draw list ran this frame (the next one gets the cascade barrier).
+	int probe_log_state = 0; // 0 waiting for a pre-pass, 1 collecting, 2 done (the log is written once per process).
+	String probe_group_desc; // Barrier group the render graph recorded for the level being replayed.
+	Vector<String> probe_log_lines;
+	void _probe_insert_barrier(RDD::CommandBufferID p_command_buffer, const char *p_reason);
+	String _probe_describe_barrier(const RDD::TextureBarrier &p_barrier) const;
+	String _probe_describe_command(int32_t p_level, uint32_t p_command_index, const RecordedCommand *p_command, uint8_t p_tag) const;
+	void _probe_finish_log();
 	DrawInstructionList draw_instruction_list;
 	ComputeInstructionList compute_instruction_list;
 	RaytracingInstructionList raytracing_instruction_list;

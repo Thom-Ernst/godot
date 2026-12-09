@@ -606,6 +606,10 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	}
 #endif
 	_register_requested_device_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, false);
+	if ((RenderingDeviceProbe::shadow_nocompress || RenderingDeviceProbe::main_depth_nocompress) && RenderingDeviceProbe::nocompress_mech != "storage") {
+		// Kit s2: lets depth images be created with compression disabled (optional; the startup line says if it is there).
+		_register_requested_device_extension(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME, false);
+	}
 	if (RenderingDeviceProbe::markers_enabled) {
 		// AMD buffer marker: GPU writes into host memory at top / bottom of pipe (probe markers, optional).
 		_register_requested_device_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME, false);
@@ -925,6 +929,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR raytracing_pipeline_features = {};
 		VkPhysicalDeviceSynchronization2FeaturesKHR sync_2_features = {};
 		VkPhysicalDeviceRayTracingValidationFeaturesNV raytracing_validation_features = {};
+		VkPhysicalDeviceImageCompressionControlFeaturesEXT image_compression_control_features = {};
 
 		const bool use_1_2_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_2;
 		if (use_1_2_features) {
@@ -1015,6 +1020,12 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			next_features = &sync_2_features;
 		}
 
+		if (enabled_device_extension_names.has(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME)) {
+			image_compression_control_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+			image_compression_control_features.pNext = next_features;
+			next_features = &image_compression_control_features;
+		}
+
 		VkPhysicalDeviceFeatures2 device_features_2 = {};
 		device_features_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 		device_features_2.pNext = next_features;
@@ -1088,6 +1099,13 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 
 		if (enabled_device_extension_names.has(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
 			device_fault_support = true;
+		}
+		if (enabled_device_extension_names.has(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME)) {
+			probe_image_compression_control = image_compression_control_features.imageCompressionControl;
+		}
+		if (RenderingDeviceProbe::shadow_nocompress || RenderingDeviceProbe::main_depth_nocompress) {
+			const bool offered = enabled_device_extension_names.has(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
+			print_line(String("PROBE s2: VK_EXT_image_compression_control: ") + (offered ? (probe_image_compression_control ? "offered by the driver, feature on, will be used" : "offered by the driver but its feature is off") : "NOT offered by this driver (or not requested because --probe-nocompress-mech storage)"));
 		}
 #if defined(VK_TRACK_DEVICE_MEMORY)
 		if (enabled_device_extension_names.has(VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME)) {
@@ -1411,6 +1429,14 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		device_fault_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
 		device_fault_features.pNext = create_info_next;
 		create_info_next = &device_fault_features;
+	}
+
+	VkPhysicalDeviceImageCompressionControlFeaturesEXT image_compression_control_create_features = {};
+	if (probe_image_compression_control) {
+		image_compression_control_create_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT;
+		image_compression_control_create_features.pNext = create_info_next;
+		image_compression_control_create_features.imageCompressionControl = VK_TRUE;
+		create_info_next = &image_compression_control_create_features;
 	}
 
 #if defined(VK_TRACK_DEVICE_MEMORY)
@@ -2353,6 +2379,38 @@ RDD::TextureID RenderingDeviceDriverVulkan::texture_create(const TextureFormat &
 	create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
+	// Kit s2: depth image created without depth compression (--probe-shadow-nocompress / --probe-main-depth-nocompress).
+	VkImageCompressionControlEXT probe_compression_control = {};
+	if (const char *probe_target = RenderingDeviceProbe::no_compress_target()) {
+		String applied = "NOT APPLIED";
+		const String &mech = RenderingDeviceProbe::nocompress_mech;
+		if (!(p_format.usage_bits & TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+			applied = "NOT APPLIED (not a depth attachment)";
+		} else {
+			if ((mech == "auto" || mech == "ext") && probe_image_compression_control) {
+				probe_compression_control.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+				probe_compression_control.pNext = create_info.pNext;
+				probe_compression_control.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+				create_info.pNext = &probe_compression_control;
+				applied = "APPLIED via VK_EXT_image_compression_control (VkImageCompressionControlEXT.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT)";
+			} else if (mech == "auto" || mech == "storage") {
+				VkFormatProperties probe_properties = {};
+				vkGetPhysicalDeviceFormatProperties(physical_device, create_info.format, &probe_properties);
+				if (probe_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
+					create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+					applied = "APPLIED via VK_IMAGE_USAGE_STORAGE_BIT (the driver is expected to drop depth metadata for an image a shader can write; not guaranteed)";
+				} else if (mech == "storage") {
+					applied = "NOT APPLIED: this format has no storage-image support";
+				} else {
+					applied = "NOT APPLIED: VK_EXT_image_compression_control is not offered (or its feature is off) and this depth format has no storage-image support";
+				}
+			} else {
+				applied = "NOT APPLIED: --probe-nocompress-mech ext, but VK_EXT_image_compression_control is not offered by this driver";
+			}
+		}
+		print_line(vformat("PROBE s2 nocompress: target=%s mech_requested=%s format=%d size=%dx%d usage=0x%x -> %s", probe_target, mech, (int)p_format.format, (int)p_format.width, (int)p_format.height, (uint32_t)create_info.usage, applied));
+	}
+
 	// Allocate memory.
 
 	uint32_t width = 0, height = 0;
@@ -3173,6 +3231,14 @@ RDD::CommandQueueFamilyID RenderingDeviceDriverVulkan::command_queue_family_get(
 }
 
 // ----- QUEUE -----
+
+String RenderingDeviceDriverVulkan::probe_describe_texture(TextureID p_texture) {
+	const TextureInfo *info = (const TextureInfo *)p_texture.id;
+	if (info == nullptr) {
+		return "texture(null)";
+	}
+	return vformat("image=0x%s view=0x%s vkFormat=%d %dx%dx%d mips=%d layers=%d samples=%d imageUsage=0x%s imageFlags=0x%s", String::num_uint64((uint64_t)info->vk_image, 16), String::num_uint64((uint64_t)info->vk_view, 16), (int)info->vk_view_create_info.format, (int)info->vk_create_info.extent.width, (int)info->vk_create_info.extent.height, (int)info->vk_create_info.extent.depth, (int)info->vk_create_info.mipLevels, (int)info->vk_create_info.arrayLayers, (int)info->vk_create_info.samples, String::num_uint64((uint64_t)info->vk_create_info.usage, 16), String::num_uint64((uint64_t)info->vk_create_info.flags, 16));
+}
 
 RDD::CommandQueueID RenderingDeviceDriverVulkan::command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue) {
 	DEV_ASSERT(p_cmd_queue_family.id != 0);

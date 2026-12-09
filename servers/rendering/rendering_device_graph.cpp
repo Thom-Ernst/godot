@@ -29,6 +29,9 @@
 /**************************************************************************/
 
 #include "rendering_device_graph.h"
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
+#include "core/os/os.h"
 #include "servers/rendering/rendering_device_probe.h"
 
 #define PRINT_RENDER_GRAPH 0
@@ -1117,11 +1120,60 @@ static const char *_probe_command_type_name(int p_type) {
 
 void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
 	RenderingDeviceProbe *probe = RenderingDeviceProbe::get_singleton();
+
+	// Kit s2 (--probe-graph-log): collect this level when it holds the pre-pass, or when we are already collecting.
+	bool probe_log_level = false;
+	bool probe_log_saw_cascade = false;
+	if (RenderingDeviceProbe::graph_log && probe_log_state != 2) {
+		bool level_has_prepass = false;
+		for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
+			const uint32_t scan_index = p_sorted_commands[i].index;
+			const RecordedCommand *scan_command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[scan_index]]);
+			if (scan_command->type == RecordedCommand::TYPE_DRAW_LIST) {
+				if (const uint8_t *scan_tag = probe_command_tags.getptr((int32_t)scan_index)) {
+					level_has_prepass = level_has_prepass || *scan_tag == RenderingDeviceProbe::TAG_PREPASS;
+				}
+			}
+		}
+		if (probe_log_state == 0 && level_has_prepass) {
+			probe_log_state = 1;
+			probe_log_lines.clear();
+		}
+		if (probe_log_state == 1) {
+			probe_log_level = true;
+			probe_log_lines.push_back(vformat("LEVEL %d (%d commands). Barrier the graph records before this level: %s", p_level, (int)p_sorted_commands_count, probe_group_desc));
+		}
+	}
+
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const uint32_t command_data_offset = command_data_offsets[command_index];
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
 		_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
+
+		// Kit s2: tagged draw lists (pre-pass, directional cascades) get the optional full barriers and the log entry.
+		uint8_t probe_tag = RenderingDeviceProbe::TAG_NONE;
+		if (command->type == RecordedCommand::TYPE_DRAW_LIST && RenderingDeviceProbe::graph_tags_wanted()) {
+			if (const uint8_t *found_tag = probe_command_tags.getptr((int32_t)command_index)) {
+				probe_tag = *found_tag;
+			}
+			if (probe_tag == RenderingDeviceProbe::TAG_CASCADE) {
+				const bool after_prepass = RenderingDeviceProbe::prepass_barrier && probe_seen_prepass;
+				const bool after_cascade = RenderingDeviceProbe::shadow_barrier && probe_after_cascade;
+				if (after_prepass || after_cascade) {
+					_probe_insert_barrier(r_command_buffer, after_prepass && after_cascade ? "prepass+cascade" : (after_prepass ? "prepass" : "cascade"));
+				}
+				probe_seen_prepass = false;
+				probe_after_cascade = true;
+			} else if (probe_tag == RenderingDeviceProbe::TAG_PREPASS) {
+				probe_seen_prepass = true;
+				probe_after_cascade = false;
+			}
+		}
+		if (probe_log_level) {
+			probe_log_lines.push_back(_probe_describe_command(p_level, command_index, command, probe_tag));
+			probe_log_saw_cascade = probe_log_saw_cascade || probe_tag == RenderingDeviceProbe::TAG_CASCADE;
+		}
 
 		// Opt-in GPU breadcrumb markers (--probe-markers): "begin" before the command, "end" after it.
 		uint32_t probe_seq = 0;
@@ -1281,6 +1333,118 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 		if (probe != nullptr) {
 			driver->command_probe_marker(r_command_buffer, probe_seq, true);
 		}
+	}
+
+	if (probe_log_level && probe_log_saw_cascade) {
+		_probe_finish_log();
+	}
+}
+
+static const char *_probe_layout_name(RDD::TextureLayout p_layout) {
+	switch (p_layout) {
+		case RDD::TEXTURE_LAYOUT_UNDEFINED:
+			return "UNDEFINED";
+		case RDD::TEXTURE_LAYOUT_GENERAL:
+			return "GENERAL";
+		case RDD::TEXTURE_LAYOUT_STORAGE_OPTIMAL:
+			return "STORAGE(GENERAL)";
+		case RDD::TEXTURE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+			return "COLOR_ATTACHMENT_OPTIMAL";
+		case RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+			return "DEPTH_STENCIL_ATTACHMENT_OPTIMAL";
+		case RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+			return "DEPTH_STENCIL_READ_ONLY_OPTIMAL";
+		case RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+			return "SHADER_READ_ONLY_OPTIMAL";
+		case RDD::TEXTURE_LAYOUT_COPY_SRC_OPTIMAL:
+			return "TRANSFER_SRC_OPTIMAL";
+		case RDD::TEXTURE_LAYOUT_COPY_DST_OPTIMAL:
+			return "TRANSFER_DST_OPTIMAL";
+		case RDD::TEXTURE_LAYOUT_RESOLVE_SRC_OPTIMAL:
+			return "RESOLVE_SRC(TRANSFER_SRC_OPTIMAL)";
+		case RDD::TEXTURE_LAYOUT_RESOLVE_DST_OPTIMAL:
+			return "RESOLVE_DST(TRANSFER_DST_OPTIMAL)";
+		default:
+			return "OTHER";
+	}
+}
+
+static String _probe_hex(uint64_t p_value) {
+	return "0x" + String::num_uint64(p_value, 16);
+}
+
+String RenderingDeviceGraph::_probe_describe_barrier(const RDD::TextureBarrier &p_barrier) const {
+	return vformat("%s | layout %s -> %s | src_access=%s dst_access=%s | aspect=%s mip %d+%d layer %d+%d", driver->probe_describe_texture(p_barrier.texture), _probe_layout_name(p_barrier.prev_layout), _probe_layout_name(p_barrier.next_layout), _probe_hex((uint64_t)p_barrier.src_access), _probe_hex((uint64_t)p_barrier.dst_access), _probe_hex((uint64_t)p_barrier.subresources.aspect), (int)p_barrier.subresources.base_mipmap, (int)p_barrier.subresources.mipmap_count, (int)p_barrier.subresources.base_layer, (int)p_barrier.subresources.layer_count);
+}
+
+String RenderingDeviceGraph::_probe_describe_command(int32_t p_level, uint32_t p_command_index, const RecordedCommand *p_command, uint8_t p_tag) const {
+	const char *label = p_command->label_index >= 0 && (uint32_t)p_command->label_index < command_label_count ? &command_label_chars[command_label_offsets[p_command->label_index]] : "(no label)";
+	String detail;
+	if (const String *noted = probe_command_names.getptr((int32_t)p_command_index)) {
+		detail = *noted;
+	}
+	const char *tag_name = p_tag == RenderingDeviceProbe::TAG_PREPASS ? " [DEPTH PRE-PASS]" : (p_tag == RenderingDeviceProbe::TAG_CASCADE ? " [DIRECTIONAL CASCADE]" : "");
+	String text = vformat("  command #%d, level %d, %s, label '%s'%s%s\n      stages previous=%s next=%s self=%s | command memory barrier src_access=%s dst_access=%s", (int)p_command_index, (int)p_level, _probe_command_type_name(p_command->type), String(label), detail.is_empty() ? String() : String(", shader ") + detail, tag_name, _probe_hex((uint64_t)p_command->previous_stages), _probe_hex((uint64_t)p_command->next_stages), _probe_hex((uint64_t)p_command->self_stages), _probe_hex((uint64_t)p_command->memory_barrier.src_access), _probe_hex((uint64_t)p_command->memory_barrier.dst_access));
+	for (int j = 0; j < p_command->normalization_barrier_count; j++) {
+		text += "\n      normalization texture barrier: " + _probe_describe_barrier(command_normalization_barriers[p_command->normalization_barrier_index + j]);
+	}
+	for (int j = 0; j < p_command->transition_barrier_count; j++) {
+		text += "\n      transition texture barrier: " + _probe_describe_barrier(command_transition_barriers[p_command->transition_barrier_index + j]);
+	}
+	if (p_command->type == RecordedCommand::TYPE_DRAW_LIST) {
+		const RecordedDrawListCommand *draw_list = static_cast<const RecordedDrawListCommand *>(p_command);
+		text += vformat("\n      draw list: region=%s, %d attachment(s), %d clear value(s)", String(Variant(draw_list->region)), (int)draw_list->trackers_count, (int)draw_list->clear_values_count);
+		ResourceTracker *const *trackers = draw_list->trackers();
+		const RDD::AttachmentLoadOp *load_ops = draw_list->load_ops();
+		const RDD::AttachmentStoreOp *store_ops = draw_list->store_ops();
+		for (uint32_t i = 0; i < draw_list->trackers_count; i++) {
+			if (trackers[i] == nullptr) {
+				continue;
+			}
+			const char *load = load_ops[i] == RDD::ATTACHMENT_LOAD_OP_LOAD ? "LOAD" : (load_ops[i] == RDD::ATTACHMENT_LOAD_OP_CLEAR ? "CLEAR" : "DONT_CARE");
+			const char *store = store_ops[i] == RDD::ATTACHMENT_STORE_OP_STORE ? "STORE" : "DONT_CARE";
+			text += vformat("\n        attachment %d: %s | usage %s | load=%s store=%s", (int)i, driver->probe_describe_texture(trackers[i]->texture_driver_id), _usage_to_string(trackers[i]->usage), load, store);
+		}
+	}
+	return text;
+}
+
+void RenderingDeviceGraph::_probe_finish_log() {
+	probe_log_state = 2;
+	String text = "PROBE graph log (printed once per process): the render graph's own view, in replay order, from the level that holds the depth pre-pass to the level that holds the first directional cascade. Stage and access values are the engine's own bit values (RenderingDeviceDriver::PipelineStageBits / BarrierAccessBits); the Vulkan driver maps them 1:1 to VkPipelineStageFlags / VkAccessFlags (COPY and RESOLVE both become TRANSFER). Layouts are what the graph transitions the image to; a texture barrier with equal src and dst layout is a pure execution/memory dependency.\n";
+	const int max_lines = 400;
+	for (int i = 0; i < probe_log_lines.size() && i < max_lines; i++) {
+		text += probe_log_lines[i] + "\n";
+	}
+	if (probe_log_lines.size() > max_lines) {
+		text += vformat("(%d more entries not shown)\n", (int)probe_log_lines.size() - max_lines);
+	}
+	probe_log_lines.clear();
+	print_line(text);
+	const String dir = RenderingDeviceProbe::output_directory();
+	DirAccess::make_dir_recursive_absolute(dir);
+	Ref<FileAccess> file = FileAccess::open(dir.path_join(itos(OS::get_singleton()->get_process_id()) + "-graph.txt"), FileAccess::WRITE);
+	if (file.is_valid()) {
+		file->store_string(text);
+		file->flush();
+	}
+}
+
+void RenderingDeviceGraph::_probe_insert_barrier(RDD::CommandBufferID p_command_buffer, const char *p_reason) {
+	if (!driver_honors_barriers) {
+		return;
+	}
+	RDD::MemoryAccessBarrier memory_barrier;
+	memory_barrier.src_access = RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	memory_barrier.dst_access = RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | RDD::BARRIER_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	driver->command_pipeline_barrier(p_command_buffer, RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT, RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT, memory_barrier, VectorView<RDD::BufferBarrier>(), VectorView<RDD::TextureBarrier>(), VectorView<RDD::AccelerationStructureBarrier>());
+	static bool printed_cascade = false;
+	static bool printed_prepass = false;
+	const bool is_prepass_reason = String(p_reason).begins_with("prepass");
+	bool &printed = is_prepass_reason ? printed_prepass : printed_cascade;
+	if (!printed) {
+		printed = true;
+		print_line(vformat("PROBE s2 barrier inserted (%s), first time: vkCmdPipelineBarrier srcStageMask=ALL_COMMANDS dstStageMask=ALL_COMMANDS, one VkMemoryBarrier srcAccessMask=DEPTH_STENCIL_ATTACHMENT_WRITE dstAccessMask=DEPTH_STENCIL_ATTACHMENT_READ|DEPTH_STENCIL_ATTACHMENT_WRITE, no image or buffer barrier (image layouts are not changed: the atlas stays DEPTH_STENCIL_ATTACHMENT_OPTIMAL). Recorded between the two render passes, outside any render pass.", String(p_reason)));
 	}
 }
 
@@ -1484,6 +1648,20 @@ void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBuffe
 	const bool are_buffer_barriers_empty = true;
 #endif
 	const bool are_acceleration_structure_barriers_empty = barrier_group.acceleration_structure_barriers.is_empty();
+	if (RenderingDeviceProbe::graph_log && probe_log_state != 2) {
+		// Kit s2 (--probe-graph-log): what the graph is about to record for this level, kept for the log.
+		String desc = vformat("src_stages=0x%s dst_stages=0x%s memory_barrier src_access=0x%s dst_access=0x%s", String::num_uint64((uint64_t)barrier_group.src_stages, 16), String::num_uint64((uint64_t)barrier_group.dst_stages, 16), String::num_uint64((uint64_t)barrier_group.memory_barrier.src_access, 16), String::num_uint64((uint64_t)barrier_group.memory_barrier.dst_access, 16));
+		for (uint32_t i = 0; i < barrier_group.normalization_barriers.size(); i++) {
+			desc += "\n        normalization texture barrier: " + _probe_describe_barrier(barrier_group.normalization_barriers[i]);
+		}
+		for (uint32_t i = 0; i < barrier_group.transition_barriers.size(); i++) {
+			desc += "\n        transition texture barrier: " + _probe_describe_barrier(barrier_group.transition_barriers[i]);
+		}
+		if (is_memory_barrier_empty && are_texture_barriers_empty && are_buffer_barriers_empty && are_acceleration_structure_barriers_empty) {
+			desc += "\n        (empty: no vkCmdPipelineBarrier is recorded for this level)";
+		}
+		probe_group_desc = desc;
+	}
 	if (is_memory_barrier_empty && are_texture_barriers_empty && are_buffer_barriers_empty && are_acceleration_structure_barriers_empty) {
 		// Commands don't require synchronization.
 		return;
@@ -1833,6 +2011,14 @@ void RenderingDeviceGraph::begin() {
 	command_synchronization_pending = false;
 	command_label_index = -1;
 	probe_command_names.clear();
+	probe_command_tags.clear();
+	probe_seen_prepass = false;
+	probe_after_cascade = false;
+	if (probe_log_state == 1) {
+		// A pre-pass without a cascade after it in the same frame: not the picture we want, start over.
+		probe_log_state = 0;
+		probe_log_lines.clear();
+	}
 	frames[frame].secondary_command_buffers_used = 0;
 	draw_instruction_list.index = 0;
 	compute_instruction_list.index = 0;
@@ -2409,6 +2595,9 @@ void RenderingDeviceGraph::add_draw_list_end() {
 	command->trackers_count = trackers_count;
 	if (RenderingDeviceProbe::get_singleton() != nullptr) {
 		probe_command_names[command_index] = RenderingDeviceProbe::take_noted_shader();
+	}
+	if (RenderingDeviceProbe::graph_tags_wanted()) {
+		probe_command_tags[command_index] = RenderingDeviceProbe::take_tag();
 	}
 
 	// Initialize the load and store operations to their default behaviors. The store behavior will be modified if a command depends on the result of this render pass.
