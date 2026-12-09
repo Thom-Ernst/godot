@@ -667,22 +667,14 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--probe-labels", "Opt-in: keep the GPU debug labels (VK_EXT_debug_utils) without --verbose.\n");
 	print_help_option("--probe-dir <path>", "Folder for the probe files (default: <executable folder>/probe).\n");
 	print_help_option("--probe-selftest-hang=<label>", "Probe self-test: inject a never-ending compute dispatch under the given pass label (needs --probe-markers). THIS HANGS THE GPU on purpose.\n");
-	print_help_option("--probe-cascades <1|2>", "Probe s2: force the directional light to 1 or 2 shadow splits.
-");
-	print_help_option("--probe-shadow-barrier", "Probe s2: full barrier between consecutive directional-cascade draw lists (Vulkan).
-");
-	print_help_option("--probe-prepass-barrier", "Probe s2: full barrier between the depth pre-pass and the first cascade draw list (Vulkan).
-");
-	print_help_option("--probe-shadow-nocompress", "Probe s2: create the directional shadow atlas without depth compression (Vulkan).
-");
-	print_help_option("--probe-main-depth-nocompress", "Probe s2: create the main depth buffer without depth compression (Vulkan).
-");
-	print_help_option("--probe-nocompress-mech <auto|ext|storage>", "Probe s2: how compression is switched off (default auto).
-");
-	print_help_option("--probe-shadow-atlas-format <16|32>", "Probe s2: force the directional shadow atlas to D16 or D32.
-");
-	print_help_option("--probe-graph-log", "Probe s2: once, log the render graph's barriers between the depth pre-pass and the cascades.
-");
+	print_help_option("--probe-cascades <1|2>", "Probe s2: force the directional light to 1 or 2 shadow splits.\n");
+	print_help_option("--probe-shadow-barrier", "Probe s2: full barrier between consecutive directional-cascade draw lists (Vulkan).\n");
+	print_help_option("--probe-prepass-barrier", "Probe s2: full barrier between the depth pre-pass and the first cascade draw list (Vulkan).\n");
+	print_help_option("--probe-shadow-nocompress", "Probe s2: create the directional shadow atlas without depth compression (Vulkan).\n");
+	print_help_option("--probe-main-depth-nocompress", "Probe s2: create the main depth buffer without depth compression (Vulkan).\n");
+	print_help_option("--probe-nocompress-mech <auto|ext|storage>", "Probe s2: how compression is switched off (default auto).\n");
+	print_help_option("--probe-shadow-atlas-format <16|32>", "Probe s2: force the directional shadow atlas to D16 or D32.\n");
+	print_help_option("--probe-graph-log", "Probe s2: once, log the render graph's barriers between the depth pre-pass and the cascades.\n");
 	print_help_option("--probe-selftest-after=<seconds>", "Seconds after start before the self-test hang may be injected (default 30).\n");
 #if defined(DEBUG_ENABLED) || defined(TOOLS_ENABLED)
 	print_help_option("--remote-debug <uri>", "Remote debug (<protocol>://<host/IP>[:<port>], e.g. tcp://127.0.0.1:6007).\n");
