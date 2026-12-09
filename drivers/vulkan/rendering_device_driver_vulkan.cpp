@@ -1940,6 +1940,10 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 
 	shader_container_format.set_debug_info_enabled(Engine::get_singleton()->is_generate_spirv_debug_info_enabled());
 
+	if (physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_AMD) {
+		print_line(String("Vulkan: AMD pre-pass barrier workaround ") + (wants_depth_prepass_shadow_barrier() ? "on (--no-amd-prepass-barrier turns it off)." : "off (--no-amd-prepass-barrier)."));
+	}
+
 #if RECORD_PIPELINE_STATISTICS
 	pipeline_statistics.file_access = FileAccess::open(RECORD_PIPELINE_STATISTICS_PATH, FileAccess::WRITE);
 	ERR_FAIL_NULL_V_MSG(pipeline_statistics.file_access, ERR_CANT_CREATE, "Couldn't write Vulkan pipeline statistics file.");
@@ -6953,6 +6957,41 @@ void RenderingDeviceDriverVulkan::command_end_label(CommandBufferID p_cmd_buffer
 		return;
 	}
 	functions.CmdEndDebugUtilsLabelEXT(command_buffer->vk_command_buffer);
+}
+
+/*********************/
+/**** WORKAROUNDS ****/
+/*********************/
+
+// EAWR: on AMD RDNA3 with the Windows Vulkan driver the GPU can hang (device lost) inside the directional shadow
+// draw lists when the first of them follows the depth pre-pass with no barrier in between. The render graph is
+// correct to record none (the two passes share no resource, and synchronization validation reports no hazard), so
+// this works around driver behaviour. It only orders GPU work: no layout changes, no image or buffer barriers.
+// Spec: gpu-hang/fix-spec-prepass-barrier.md ("barrier between the depth pre-pass and the first directional-shadow
+// pass"). --no-amd-prepass-barrier turns it off for A/B testing, or once a driver fix exists.
+bool RenderingDeviceDriverVulkan::wants_depth_prepass_shadow_barrier() const {
+	return physical_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_AMD && Engine::get_singleton()->is_amd_prepass_barrier_enabled();
+}
+
+void RenderingDeviceDriverVulkan::command_depth_prepass_shadow_barrier(CommandBufferID p_cmd_buffer) {
+	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+	const bool narrow = Engine::get_singleton()->is_amd_prepass_barrier_narrow();
+
+	VkMemoryBarrier memory_barrier = {};
+	memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	memory_barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	memory_barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+	// The full barrier is the variant that was shown to stop the hang. The narrow one is opt-in and unproven.
+	const VkPipelineStageFlags src_stages = narrow ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const VkPipelineStageFlags dst_stages = narrow ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	vkCmdPipelineBarrier(command_buffer->vk_command_buffer, src_stages, dst_stages, 0, 1, &memory_barrier, 0, nullptr, 0, nullptr);
+
+	static bool reported = false;
+	if (!reported) {
+		reported = true;
+		print_line(String("Vulkan: AMD pre-pass barrier recorded between the depth pre-pass and the first directional shadow pass (") + (narrow ? "narrow, experimental" : "all commands") + ").");
+	}
 }
 
 /****************/

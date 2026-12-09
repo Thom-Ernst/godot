@@ -854,6 +854,14 @@ public:
 	virtual String probe_marker_mechanism() const { return "none"; }
 	// Kit s2: one line naming a texture (image handle, format, size, usage) for the render graph log; empty by default.
 	virtual String probe_describe_texture(TextureID p_texture) { return String(); }
+	/*********************/
+	/**** WORKAROUNDS ****/
+	/*********************/
+
+	// EAWR: lets a driver ask the render graph for a barrier between the depth pre-pass and the first directional
+	// shadow pass of a frame. Only the Vulkan driver overrides these; every other backend records nothing.
+	virtual bool wants_depth_prepass_shadow_barrier() const { return false; }
+	virtual void command_depth_prepass_shadow_barrier(CommandBufferID p_cmd_buffer) {}
 
 	/********************/
 	/**** SUBMISSION ****/

@@ -783,6 +783,14 @@ public:
 	virtual const volatile uint32_t *probe_marker_memory() const override final;
 	virtual String probe_describe_texture(TextureID p_texture) override final;
 	virtual String probe_marker_mechanism() const override final { return device_functions.CmdWriteBufferMarkerAMD != nullptr ? String("vkCmdWriteBufferMarkerAMD (VK_AMD_buffer_marker): begin at top of pipe, end at bottom of pipe") : String("vkCmdFillBuffer fallback (no VK_AMD_buffer_marker): end marker behind a full barrier"); }
+
+	/*********************/
+	/**** WORKAROUNDS ****/
+	/*********************/
+
+	virtual bool wants_depth_prepass_shadow_barrier() const override final;
+	virtual void command_depth_prepass_shadow_barrier(CommandBufferID p_cmd_buffer) override final;
+
 	void print_lost_device_info();
 	void on_device_lost() const;
 	static String get_vulkan_result(VkResult err);
