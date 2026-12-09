@@ -773,6 +773,14 @@ public:
 	/**** DEBUG *****/
 	/****************/
 	virtual void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) override final;
+
+	/*********************/
+	/**** WORKAROUNDS ****/
+	/*********************/
+
+	virtual bool wants_depth_prepass_shadow_barrier() const override final;
+	virtual void command_depth_prepass_shadow_barrier(CommandBufferID p_cmd_buffer) override final;
+
 	void print_lost_device_info();
 	void on_device_lost() const;
 	static String get_vulkan_result(VkResult err);

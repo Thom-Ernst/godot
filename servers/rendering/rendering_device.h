@@ -1564,6 +1564,9 @@ public:
 	uint32_t draw_list_get_current_pass();
 	DrawListID draw_list_switch_to_next_pass();
 
+	// EAWR: marks the active draw list for driver workarounds (RDG::DrawListMark). Not exposed to scripting.
+	void draw_list_set_mark(RenderingDeviceGraph::DrawListMark p_mark);
+
 	void draw_list_end();
 
 private:

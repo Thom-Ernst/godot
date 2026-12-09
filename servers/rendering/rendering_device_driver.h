@@ -844,6 +844,15 @@ public:
 	/****************/
 	virtual void command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) = 0;
 
+	/*********************/
+	/**** WORKAROUNDS ****/
+	/*********************/
+
+	// EAWR: lets a driver ask the render graph for a barrier between the depth pre-pass and the first directional
+	// shadow pass of a frame. Only the Vulkan driver overrides these; every other backend records nothing.
+	virtual bool wants_depth_prepass_shadow_barrier() const { return false; }
+	virtual void command_depth_prepass_shadow_barrier(CommandBufferID p_cmd_buffer) {}
+
 	/********************/
 	/**** SUBMISSION ****/
 	/********************/
