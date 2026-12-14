@@ -81,6 +81,9 @@ private:
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	bool accurate_breadcrumbs = false;
 #endif
+	// EAWR: AMD Vulkan workaround, see RenderingDeviceDriverVulkan::command_depth_prepass_shadow_barrier().
+	bool amd_prepass_barrier = true;
+	bool amd_prepass_barrier_narrow = false;
 	int32_t gpu_idx = -1;
 
 	uint64_t _process_frames = 0;
@@ -215,6 +218,8 @@ public:
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	bool is_accurate_breadcrumbs_enabled() const;
 #endif
+	bool is_amd_prepass_barrier_enabled() const { return amd_prepass_barrier; }
+	bool is_amd_prepass_barrier_narrow() const { return amd_prepass_barrier_narrow; }
 	int32_t get_gpu_index() const;
 
 	void increment_frames_drawn();

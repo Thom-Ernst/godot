@@ -152,6 +152,13 @@ public:
 		RDD::BufferTextureCopyRegion region;
 	};
 
+	// EAWR: what a draw list is, for driver workarounds that depend on the order of passes (not on shared resources).
+	enum DrawListMark : uint8_t {
+		DRAW_LIST_MARK_NONE,
+		DRAW_LIST_MARK_DEPTH_PREPASS,
+		DRAW_LIST_MARK_DIRECTIONAL_SHADOW,
+	};
+
 	enum ResourceUsage {
 		RESOURCE_USAGE_NONE,
 		RESOURCE_USAGE_COPY_FROM,
@@ -304,6 +311,7 @@ private:
 		uint32_t breadcrumb;
 #endif
 		bool split_cmd_buffer = false;
+		DrawListMark mark = DRAW_LIST_MARK_NONE;
 	};
 
 	struct RecordedCommandSort {
@@ -430,6 +438,7 @@ private:
 		uint32_t breadcrumb = 0;
 #endif
 		bool split_cmd_buffer = false;
+		DrawListMark mark = DRAW_LIST_MARK_NONE;
 
 		_FORCE_INLINE_ RDD::RenderPassClearValue *clear_values() {
 			return reinterpret_cast<RDD::RenderPassClearValue *>(&this[1]);
@@ -839,6 +848,10 @@ private:
 	bool driver_honors_barriers : 1;
 	bool driver_clears_with_copy_engine : 1;
 	bool driver_buffers_require_transitions : 1;
+	// EAWR: see RDD::wants_depth_prepass_shadow_barrier(). "Pending" is set by a depth pre-pass draw list during the
+	// replay of a frame and consumed by the first directional shadow draw list that is replayed after it.
+	bool driver_wants_depth_prepass_shadow_barrier = false;
+	bool depth_prepass_shadow_barrier_pending = false;
 	WorkaroundsState workarounds_state;
 	TightLocalVector<Frame> frames;
 	uint32_t frame = 0;
@@ -939,6 +952,7 @@ public:
 	void add_draw_list_uniform_set_prepare_for_use(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);
 	void add_draw_list_usage(ResourceTracker *p_tracker, ResourceUsage p_usage);
 	void add_draw_list_usages(VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
+	void add_draw_list_mark(DrawListMark p_mark); // EAWR: marks the draw list being recorded.
 	void add_draw_list_end();
 	void add_texture_clear_color(RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, const Color &p_color, const RDD::TextureSubresourceRange &p_range);
 	void add_texture_clear_depth_stencil(RDD::TextureID p_dst, ResourceTracker *p_dst_tracker, float p_depth, uint8_t p_stencil, const RDD::TextureSubresourceRange &p_range);

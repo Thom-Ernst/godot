@@ -6344,6 +6344,14 @@ void RenderingDevice::_draw_list_end(Rect2i *r_last_viewport) {
 	draw_list = DrawList();
 }
 
+void RenderingDevice::draw_list_set_mark(RDG::DrawListMark p_mark) {
+	ERR_RENDER_THREAD_GUARD();
+
+	ERR_FAIL_COND_MSG(!draw_list.active, "Immediate draw list is already inactive.");
+
+	draw_graph.add_draw_list_mark(p_mark);
+}
+
 void RenderingDevice::draw_list_end() {
 	ERR_RENDER_THREAD_GUARD();
 

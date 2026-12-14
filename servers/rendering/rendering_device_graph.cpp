@@ -1051,6 +1051,7 @@ void RenderingDeviceGraph::_add_draw_list_begin(FramebufferCache *p_framebuffer_
 	}
 
 	draw_instruction_list.split_cmd_buffer = p_split_cmd_buffer;
+	draw_instruction_list.mark = DRAW_LIST_MARK_NONE;
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	draw_instruction_list.breadcrumb = p_breadcrumb;
@@ -1163,6 +1164,17 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					uint32_t command_buffer_index = r_command_buffer_pool.buffers_used++;
 					r_command_buffer = r_command_buffer_pool.buffers[command_buffer_index];
 					driver->command_buffer_begin(r_command_buffer);
+				}
+
+				// EAWR: AMD Vulkan workaround. This runs on the replay order, after the graph has sorted the commands, so it
+				// holds however the graph orders them; the barrier lands outside any render pass.
+				if (driver_wants_depth_prepass_shadow_barrier) {
+					if (draw_list_command->mark == DRAW_LIST_MARK_DEPTH_PREPASS) {
+						depth_prepass_shadow_barrier_pending = true;
+					} else if (draw_list_command->mark == DRAW_LIST_MARK_DIRECTIONAL_SHADOW && depth_prepass_shadow_barrier_pending) {
+						driver->command_depth_prepass_shadow_barrier(r_command_buffer);
+						depth_prepass_shadow_barrier_pending = false;
+					}
 				}
 
 				const VectorView clear_values(draw_list_command->clear_values(), draw_list_command->clear_values_count);
@@ -1736,6 +1748,7 @@ void RenderingDeviceGraph::initialize(RDD *p_driver, RenderPassCreationFunction 
 	driver_honors_barriers = driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS);
 	driver_clears_with_copy_engine = driver->api_trait_get(RDD::API_TRAIT_CLEARS_WITH_COPY_ENGINE);
 	driver_buffers_require_transitions = driver->api_trait_get(RDD::API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS);
+	driver_wants_depth_prepass_shadow_barrier = driver->wants_depth_prepass_shadow_barrier();
 }
 
 void RenderingDeviceGraph::finalize() {
@@ -1773,6 +1786,7 @@ void RenderingDeviceGraph::begin() {
 	command_synchronization_index = -1;
 	command_synchronization_pending = false;
 	command_label_index = -1;
+	depth_prepass_shadow_barrier_pending = false;
 	frames[frame].secondary_command_buffers_used = 0;
 	draw_instruction_list.index = 0;
 	compute_instruction_list.index = 0;
@@ -2321,6 +2335,10 @@ void RenderingDeviceGraph::add_draw_list_usages(VectorView<ResourceTracker *> p_
 	}
 }
 
+void RenderingDeviceGraph::add_draw_list_mark(DrawListMark p_mark) {
+	draw_instruction_list.mark = p_mark;
+}
+
 void RenderingDeviceGraph::add_draw_list_end() {
 	FramebufferCache *framebuffer_cache = draw_instruction_list.framebuffer_cache;
 	int32_t command_index;
@@ -2342,6 +2360,7 @@ void RenderingDeviceGraph::add_draw_list_end() {
 	command->breadcrumb = draw_instruction_list.breadcrumb;
 #endif
 	command->split_cmd_buffer = draw_instruction_list.split_cmd_buffer;
+	command->mark = draw_instruction_list.mark;
 	command->clear_values_count = draw_instruction_list.attachment_clear_values.size();
 	command->trackers_count = trackers_count;
 
