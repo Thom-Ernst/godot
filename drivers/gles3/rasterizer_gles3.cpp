@@ -42,6 +42,8 @@
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
 
+#include <cstdlib>
+
 #define _EXT_DEBUG_OUTPUT_SYNCHRONOUS_ARB 0x8242
 #define _EXT_DEBUG_NEXT_LOGGED_MESSAGE_LENGTH_ARB 0x8243
 #define _EXT_DEBUG_CALLBACK_FUNCTION_ARB 0x8244
@@ -275,10 +277,13 @@ RasterizerGLES3::RasterizerGLES3() {
 #endif
 	}
 
-	// FIXME this is an early return from a constructor.  Any other code using this instance will crash or the finalizer will crash, because none of
-	// the members of this instance are initialized, so this just makes debugging harder.  It should either crash here intentionally,
-	// or we need to actually test for this situation before constructing this.
-	ERR_FAIL_COND_MSG(!glad_loaded, "Error initializing GLAD.");
+	// EAWR: no member of this instance exists yet and no caller checks, so an early return would be an access violation
+	// right after it. This can run on the render thread while the main thread waits for it: end the process here.
+	if (!glad_loaded) {
+		ERR_PRINT("Error initializing GLAD.");
+		OS::get_singleton()->alert_no_rendering_driver();
+		std::_Exit(EXIT_FAILURE);
+	}
 #endif // GLAD_ENABLED
 
 #ifdef GL_DEBUG_CALLBACK

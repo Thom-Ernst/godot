@@ -150,6 +150,17 @@ void OS::printerr(const char *p_format, ...) {
 	va_end(argp);
 }
 
+void OS::alert_no_rendering_driver() {
+	const String adapters = get_display_adapter_summary();
+	ERR_PRINT(vformat("No usable rendering driver (Vulkan or Direct3D 12). Graphics: %s", adapters.is_empty() ? String("unknown") : adapters.replace("\n", "; ")));
+	String message = "Your graphics card or its driver cannot run this game: it needs Vulkan or Direct3D 12.\n\n"
+					 "Install the newest graphics driver from the website of the graphics card's maker (AMD, Intel or NVIDIA), then restart the PC.";
+	if (!adapters.is_empty()) {
+		message += "\n\nGraphics card:\n" + adapters;
+	}
+	alert(message, "Unable to start the graphics");
+}
+
 void OS::alert(const String &p_alert, const String &p_title) {
 	fprintf(stderr, "%s: %s\n", p_title.utf8().get_data(), p_alert.utf8().get_data());
 }

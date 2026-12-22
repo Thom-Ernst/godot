@@ -842,6 +842,24 @@ Vector<String> OS_Windows::get_video_adapter_driver_info() const {
 	return info;
 }
 
+String OS_Windows::get_display_adapter_summary() const {
+	Vector<String> lines;
+	DISPLAY_DEVICEW device = {};
+	device.cb = sizeof(device);
+	for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); i++) {
+		const String name = String::utf16((const char16_t *)device.DeviceString).strip_edges();
+		if (!(device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) || name.is_empty()) {
+			continue;
+		}
+		const Vector<String> driver = _get_video_adapter_driver_info_reg(name);
+		const String line = driver.size() > 1 ? vformat("%s (driver %s)", name, driver[1]) : name;
+		if (!lines.has(line)) { // An adapter is listed once per output.
+			lines.push_back(line);
+		}
+	}
+	return String("\n").join(lines);
+}
+
 bool OS_Windows::get_user_prefers_integrated_gpu() const {
 	// On Windows 10, the preferred GPU configured in Windows Settings is
 	// stored in the registry under the key

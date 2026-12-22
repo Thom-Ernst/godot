@@ -188,6 +188,10 @@ public:
 	virtual Rect2 calculate_boot_screen_rect(const Size2 &p_window_size, const Size2 &p_imgrect_size) const;
 
 	virtual void alert(const String &p_alert, const String &p_title = "ALERT!");
+	// EAWR: the display adapters in use with their driver versions, one per line. Needs no rendering driver.
+	virtual String get_display_adapter_summary() const { return String(); }
+	// EAWR: tells the player that no rendering driver works on this PC, and logs the adapters.
+	void alert_no_rendering_driver();
 
 	struct GDExtensionData {
 		bool also_set_library_path = false;
