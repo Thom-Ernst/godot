@@ -167,6 +167,7 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	RaytracingCapabilities raytracing_capabilities;
 	bool pipeline_cache_control_support = false;
 	bool device_fault_support = false;
+	bool swapchain_maintenance_1_support = false;
 	bool framebuffer_depth_resolve = false;
 #if defined(VK_TRACK_DEVICE_MEMORY)
 	bool device_memory_report_support = false;
@@ -431,6 +432,9 @@ private:
 		TightLocalVector<VkImage> images;
 		TightLocalVector<VkImageView> image_views;
 		TightLocalVector<VkSemaphore> present_semaphores;
+		TightLocalVector<VkFence> present_fences; // One per image. Empty if VK_EXT_swapchain_maintenance1 is not supported.
+		TightLocalVector<bool> present_fences_pending;
+		Queue *present_queue = nullptr; // Last queue that presented an image without a fence.
 		TightLocalVector<FramebufferID> framebuffers;
 		LocalVector<CommandQueue *> command_queues_acquired;
 		LocalVector<uint32_t> command_queues_acquired_semaphores;
@@ -443,6 +447,7 @@ private:
 	};
 
 	bool _determine_swap_chain_format(RenderingContextDriver::SurfaceID p_surface, VkFormat &r_format, VkColorSpaceKHR &r_color_space, RDD::ColorSpace &r_rdd_color_space);
+	void _swap_chain_wait_for_present(SwapChain *p_swap_chain);
 	void _swap_chain_release(SwapChain *p_swap_chain);
 
 public:
