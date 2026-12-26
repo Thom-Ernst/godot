@@ -179,7 +179,6 @@ public:
 	VkQueueFamilyProperties queue_family_get(uint32_t p_device_index, uint32_t p_queue_family_index) const;
 	bool queue_family_supports_present(VkPhysicalDevice p_physical_device, uint32_t p_queue_family_index, SurfaceID p_surface) const;
 	const Functions &functions_get() const;
-	bool is_instance_extension_enabled(const CharString &p_extension_name) const;
 
 	static VkAllocationCallbacks *get_allocation_callbacks(VkObjectType p_type);
 

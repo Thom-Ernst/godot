@@ -92,9 +92,6 @@ static const uint32_t BREADCRUMB_BUFFER_ENTRIES = 512u;
 
 static const uint32_t MAX_DYNAMIC_BUFFERS = 8u; // Minimum guaranteed by Vulkan.
 
-// Upper bound for a presentation to finish. It is only reached when the driver or the window system is stuck.
-static const uint64_t PRESENT_FENCE_TIMEOUT_NS = 1000000000ull;
-
 static const VkFormat RD_TO_VK_FORMAT[RDD::DATA_FORMAT_MAX] = {
 	VK_FORMAT_R4G4_UNORM_PACK8,
 	VK_FORMAT_R4G4B4A4_UNORM_PACK16,
@@ -594,10 +591,6 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_NV_RAY_TRACING_VALIDATION_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
 
-	if (context_driver->is_instance_extension_enabled(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) && context_driver->is_instance_extension_enabled(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
-		_register_requested_device_extension(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME, false);
-	}
-
 	// We don't actually use this extension, but some runtime components on some platforms
 	// can and will fill the validation layers with useless info otherwise if not enabled.
 	_register_requested_device_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, false);
@@ -927,7 +920,6 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR raytracing_pipeline_features = {};
 		VkPhysicalDeviceSynchronization2FeaturesKHR sync_2_features = {};
 		VkPhysicalDeviceRayTracingValidationFeaturesNV raytracing_validation_features = {};
-		VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swapchain_maintenance_1_features = {};
 
 		const bool use_1_2_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_2;
 		if (use_1_2_features) {
@@ -1018,18 +1010,10 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			next_features = &sync_2_features;
 		}
 
-		if (enabled_device_extension_names.has(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
-			swapchain_maintenance_1_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
-			swapchain_maintenance_1_features.pNext = next_features;
-			next_features = &swapchain_maintenance_1_features;
-		}
-
 		VkPhysicalDeviceFeatures2 device_features_2 = {};
 		device_features_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 		device_features_2.pNext = next_features;
 		functions.GetPhysicalDeviceFeatures2(physical_device, &device_features_2);
-
-		swapchain_maintenance_1_support = swapchain_maintenance_1_features.swapchainMaintenance1;
 
 		if (use_1_2_features) {
 #ifdef MACOS_ENABLED
@@ -1422,14 +1406,6 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		device_fault_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
 		device_fault_features.pNext = create_info_next;
 		create_info_next = &device_fault_features;
-	}
-
-	VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swapchain_maintenance_1_features = {};
-	if (swapchain_maintenance_1_support) {
-		swapchain_maintenance_1_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
-		swapchain_maintenance_1_features.pNext = create_info_next;
-		swapchain_maintenance_1_features.swapchainMaintenance1 = VK_TRUE;
-		create_info_next = &swapchain_maintenance_1_features;
 	}
 
 #if defined(VK_TRACK_DEVICE_MEMORY)
@@ -3343,45 +3319,6 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		present_info.pImageIndices = image_indices.ptr();
 		present_info.pResults = results.ptr();
 
-		// Request a fence for each presentation, so the swap chain and its semaphores are not destroyed while they are in use.
-		thread_local LocalVector<VkFence> present_fences;
-		present_fences.clear();
-		bool use_present_fences = swapchain_maintenance_1_support;
-#if defined(SWAPPY_FRAME_PACING_ENABLED)
-		use_present_fences = use_present_fences && !swappy_frame_pacer_enable;
-#endif
-		for (uint32_t i = 0; i < p_swap_chains.size() && use_present_fences; i++) {
-			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
-			const uint32_t image_index = swap_chain->image_index;
-			VkFence present_fence = swap_chain->present_fences[image_index];
-			if (swap_chain->present_fences_pending[image_index]) {
-				// The image was acquired again, so its previous presentation is over or about to be.
-				if (vkWaitForFences(vk_device, 1, &present_fence, VK_TRUE, PRESENT_FENCE_TIMEOUT_NS) != VK_SUCCESS || vkResetFences(vk_device, 1, &present_fence) != VK_SUCCESS) {
-					use_present_fences = false;
-					break;
-				}
-				swap_chain->present_fences_pending[image_index] = false;
-			}
-			present_fences.push_back(present_fence);
-		}
-
-		VkSwapchainPresentFenceInfoEXT present_fence_info = {};
-		if (use_present_fences) {
-			present_fence_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
-			present_fence_info.swapchainCount = present_fences.size();
-			present_fence_info.pFences = present_fences.ptr();
-			present_info.pNext = &present_fence_info;
-		}
-
-		for (uint32_t i = 0; i < p_swap_chains.size(); i++) {
-			SwapChain *swap_chain = (SwapChain *)(p_swap_chains[i].id);
-			if (use_present_fences) {
-				swap_chain->present_fences_pending[swap_chain->image_index] = true;
-			} else {
-				swap_chain->present_queue = &device_queue;
-			}
-		}
-
 		device_queue.submit_mutex.lock();
 #if defined(SWAPPY_FRAME_PACING_ENABLED)
 		if (swappy_frame_pacer_enable) {
@@ -3683,37 +3620,7 @@ bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextD
 	return found;
 }
 
-void RenderingDeviceDriverVulkan::_swap_chain_wait_for_present(SwapChain *p_swap_chain) {
-	// The fences of the command queues only cover the submitted commands. Presentation happens after them and still waits on
-	// the present semaphores, so it must be over before the semaphores and the swap chain can be destroyed.
-	thread_local LocalVector<VkFence> pending_fences;
-	pending_fences.clear();
-	for (uint32_t i = 0; i < p_swap_chain->present_fences.size(); i++) {
-		if (p_swap_chain->present_fences_pending[i]) {
-			pending_fences.push_back(p_swap_chain->present_fences[i]);
-			p_swap_chain->present_fences_pending[i] = false;
-		}
-	}
-
-	if (!pending_fences.is_empty()) {
-		VkResult err = vkWaitForFences(vk_device, pending_fences.size(), pending_fences.ptr(), VK_TRUE, PRESENT_FENCE_TIMEOUT_NS);
-		if (err != VK_SUCCESS) {
-			WARN_PRINT(vformat("Presentation did not finish before the swap chain was released (VkResult %d).", err));
-		}
-	}
-
-	if (p_swap_chain->present_queue != nullptr) {
-		// Without a present fence, waiting for the queue is the closest option available. It covers all submitted work and, in
-		// practice, the semaphore waits of the presentations queued before it, but the specification does not guarantee the latter.
-		MutexLock lock(p_swap_chain->present_queue->submit_mutex);
-		vkQueueWaitIdle(p_swap_chain->present_queue->queue);
-		p_swap_chain->present_queue = nullptr;
-	}
-}
-
 void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
-	_swap_chain_wait_for_present(swap_chain);
-
 	// Destroy views and framebuffers associated to the swapchain's images.
 	for (FramebufferID framebuffer : swap_chain->framebuffers) {
 		framebuffer_free(framebuffer);
@@ -3758,13 +3665,6 @@ void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
 	}
 
 	swap_chain->present_semaphores.clear();
-
-	for (VkFence present_fence : swap_chain->present_fences) {
-		vkDestroyFence(vk_device, present_fence, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_FENCE));
-	}
-
-	swap_chain->present_fences.clear();
-	swap_chain->present_fences_pending.clear();
 }
 
 RenderingDeviceDriver::SwapChainID RenderingDeviceDriverVulkan::swap_chain_create(RenderingContextDriver::SurfaceID p_surface) {
@@ -4085,18 +3985,6 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't create Vulkan semaphore for swapchain image (VkResult error %d).", err));
 
 		swap_chain->present_semaphores.push_back(vk_semaphore);
-
-		if (swapchain_maintenance_1_support) {
-			VkFenceCreateInfo fence_create_info = {};
-			fence_create_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-
-			VkFence vk_fence = VK_NULL_HANDLE;
-			err = vkCreateFence(vk_device, &fence_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_FENCE), &vk_fence);
-			ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't create Vulkan fence for swapchain image (VkResult error %d).", err));
-
-			swap_chain->present_fences.push_back(vk_fence);
-			swap_chain->present_fences_pending.push_back(false);
-		}
 	}
 
 	// Once everything's been created correctly, indicate the surface no longer needs to be resized.

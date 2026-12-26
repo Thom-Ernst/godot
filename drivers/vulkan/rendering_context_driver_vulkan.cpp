@@ -443,10 +443,6 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 	// This extension allows us to use colorspaces other than SRGB.
 	_register_requested_instance_extension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME, false);
 
-	// These extensions are required by VK_EXT_swapchain_maintenance1, which provides fences for presentation.
-	_register_requested_instance_extension(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, false);
-	_register_requested_instance_extension(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME, false);
-
 #if defined(USE_VOLK) && (defined(MACOS_ENABLED) || defined(IOS_ENABLED))
 	_register_requested_instance_extension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, true);
 #endif
@@ -1089,10 +1085,6 @@ bool RenderingContextDriverVulkan::queue_family_supports_present(VkPhysicalDevic
 	VkBool32 present_supported = false;
 	VkResult err = vkGetPhysicalDeviceSurfaceSupportKHR(p_physical_device, p_queue_family_index, surface->vk_surface, &present_supported);
 	return err == VK_SUCCESS && present_supported;
-}
-
-bool RenderingContextDriverVulkan::is_instance_extension_enabled(const CharString &p_extension_name) const {
-	return enabled_instance_extension_names.has(p_extension_name);
 }
 
 const RenderingContextDriverVulkan::Functions &RenderingContextDriverVulkan::functions_get() const {
