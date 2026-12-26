@@ -3719,20 +3719,24 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		}
 	}
 
+	// The window can change its size while the swap chain is created, so its size is read once. After that only the extent counts.
+	uint32_t window_width = surface->width;
+	uint32_t window_height = surface->height;
+
 	VkExtent2D extent;
 	if (surface_capabilities.currentExtent.width == 0xFFFFFFFF) {
 		// The current extent is currently undefined, so the current surface width and height will be clamped to the surface's capabilities.
 		// We can only be here on the second call to swap_chain_resize(), by which time surface->width & surface->height should already be swapped if needed.
-		extent.width = CLAMP(surface->width, surface_capabilities.minImageExtent.width, surface_capabilities.maxImageExtent.width);
-		extent.height = CLAMP(surface->height, surface_capabilities.minImageExtent.height, surface_capabilities.maxImageExtent.height);
+		extent.width = CLAMP(window_width, surface_capabilities.minImageExtent.width, surface_capabilities.maxImageExtent.width);
+		extent.height = CLAMP(window_height, surface_capabilities.minImageExtent.height, surface_capabilities.maxImageExtent.height);
 	} else {
 		// Grab the dimensions from the current extent.
 		extent = surface_capabilities.currentExtent;
-		surface->width = extent.width;
-		surface->height = extent.height;
+		surface->width = window_width = extent.width;
+		surface->height = window_height = extent.height;
 	}
 
-	if (surface->width == 0 || surface->height == 0) {
+	if (window_width == 0 || window_height == 0) {
 		// The surface doesn't have valid dimensions, so we can't create a swap chain.
 		return ERR_SKIP;
 	}
@@ -3959,8 +3963,8 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	fb_create_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
 	fb_create_info.renderPass = vk_render_pass;
 	fb_create_info.attachmentCount = 1;
-	fb_create_info.width = surface->width;
-	fb_create_info.height = surface->height;
+	fb_create_info.width = extent.width;
+	fb_create_info.height = extent.height;
 	fb_create_info.layers = 1;
 
 	VkFramebuffer vk_framebuffer;
@@ -3987,8 +3991,15 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		swap_chain->present_semaphores.push_back(vk_semaphore);
 	}
 
+	surface->image_width = extent.width;
+	surface->image_height = extent.height;
+
 	// Once everything's been created correctly, indicate the surface no longer needs to be resized.
 	context_driver->surface_set_needs_resize(swap_chain->surface, false);
+	if (surface->width != window_width || surface->height != window_height) {
+		// The window changed its size in the meantime, so the next frame needs another swap chain.
+		context_driver->surface_set_needs_resize(swap_chain->surface, true);
+	}
 
 	return OK;
 }
