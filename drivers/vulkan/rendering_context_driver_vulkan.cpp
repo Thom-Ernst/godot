@@ -1026,12 +1026,13 @@ float RenderingContextDriverVulkan::surface_get_hdr_output_max_value(SurfaceID p
 
 uint32_t RenderingContextDriverVulkan::surface_get_width(SurfaceID p_surface) const {
 	Surface *surface = (Surface *)(p_surface);
-	return surface->width;
+	// Drawing must stay inside the images of the swap chain, even if the window is already larger.
+	return surface->image_width != 0 ? surface->image_width : surface->width;
 }
 
 uint32_t RenderingContextDriverVulkan::surface_get_height(SurfaceID p_surface) const {
 	Surface *surface = (Surface *)(p_surface);
-	return surface->height;
+	return surface->image_height != 0 ? surface->image_height : surface->height;
 }
 
 void RenderingContextDriverVulkan::surface_set_needs_resize(SurfaceID p_surface, bool p_needs_resize) {
