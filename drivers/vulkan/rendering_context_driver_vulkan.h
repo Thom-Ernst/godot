@@ -160,8 +160,10 @@ public:
 	// Vulkan-only methods.
 	struct Surface {
 		VkSurfaceKHR vk_surface = VK_NULL_HANDLE;
-		uint32_t width = 0;
+		uint32_t width = 0; // Size of the window. The thread that handles window events can change it at any time.
 		uint32_t height = 0;
+		uint32_t image_width = 0; // Size of the images of the current swap chain. Only changed when the swap chain is created.
+		uint32_t image_height = 0;
 		DisplayServerEnums::VSyncMode vsync_mode = DisplayServerEnums::VSYNC_ENABLED;
 		bool needs_resize = false;
 
