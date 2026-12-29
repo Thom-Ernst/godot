@@ -8611,7 +8611,17 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 }
 
 Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
-	DirAccess::make_dir_recursive_absolute(pipeline_cache_file_path.get_base_dir());
+	const String cache_dir = pipeline_cache_file_path.get_base_dir();
+	DirAccess::make_dir_recursive_absolute(cache_dir);
+
+	// Remove what processes that were ended during a save left behind (see _save_pipeline_cache()). If one of them is still saving, only that save fails and the cache stays.
+	const String temp_prefix = pipeline_cache_file_path.get_file() + ".";
+	for (const String &file : DirAccess::get_files_at(cache_dir)) {
+		const int64_t process_id = file.trim_prefix(temp_prefix).to_int();
+		if (process_id > 0 && file == vformat("%s%d.tmp", temp_prefix, process_id)) {
+			DirAccess::remove_absolute(cache_dir.path_join(file));
+		}
+	}
 
 	if (FileAccess::exists(pipeline_cache_file_path)) {
 		Error file_error;
@@ -8678,9 +8688,26 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
-	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
-	if (f.is_valid()) {
-		f->store_buffer(cache_blob);
+	// Several processes can share the cache file. Each writes a file of its own, which takes the place of the cache only once it is complete.
+	const String temp_path = vformat("%s.%d.tmp", self->pipeline_cache_file_path, OS::get_singleton()->get_process_id());
+	bool stored = false;
+	{
+		Ref<FileAccess> f = FileAccess::open(temp_path, FileAccess::WRITE, nullptr);
+		stored = f.is_valid() && f->store_buffer(cache_blob);
+	}
+	if (stored) {
+		// The last bytes are only written when the file is closed.
+		Ref<FileAccess> f = FileAccess::open(temp_path, FileAccess::READ, nullptr);
+		stored = f.is_valid() && f->get_length() == (uint64_t)cache_blob.size();
+	}
+	if (stored) {
+		stored = DirAccess::rename_absolute(temp_path, self->pipeline_cache_file_path) == OK;
+	}
+	if (!stored) {
+		WARN_PRINT("The pipeline cache could not be saved. An existing file is kept.");
+		if (FileAccess::exists(temp_path)) {
+			DirAccess::remove_absolute(temp_path);
+		}
 	}
 }
 

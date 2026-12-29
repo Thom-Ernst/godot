@@ -595,7 +595,7 @@ private:
 	struct PipelineCache {
 		String file_path;
 		size_t current_size = 0;
-		Vector<uint8_t> buffer; // Header then data.
+		PipelineCacheHeader header; // Without the size and hash of the data, which are set when saving.
 		VkPipelineCache vk_cache = VK_NULL_HANDLE;
 	};
 
